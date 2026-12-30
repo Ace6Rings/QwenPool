@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
+wheelhouse/
+build*/
+dist/
+*.zip
+__pycache__/
+*.pyc
+*.part
+*.spec
+*.key
+*.pem
+worker.json
+coordinator.json
+audit.json
+known_hosts/
+*.tar.gz

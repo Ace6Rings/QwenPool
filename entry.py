@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
+"""Single stable source/frozen executable dispatcher for Qwen Pool."""
+import sys
+import pool
+
+def main(argv=None):
+    args=list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0]=="worker-desktop":
+        import desktop_worker
+        desktop_worker.main()
+        return 0
+    if args[0]=="pairing-info":
+        import pairing_info
+        sys.argv=[sys.argv[0],*args[1:]]
+        pairing_info.main();return 0
+    if args[0]=="demo-model":
+        import demo_model
+        return demo_model.main(args[1:])
+    if args[0]=="--version":
+        print("Qwen Pool "+pool.VERSION);return 0
+    return pool.main(args)
+
+if __name__=="__main__":raise SystemExit(main())

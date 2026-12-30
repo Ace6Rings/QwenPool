@@ -1,0 +1,49 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "qwenpool": {
+      "env": [
+        "QWEN_POOL_CALLER_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8765/v1"
+      },
+      "models": {
+        "auto": {
+          "modelID": "qwenpool/auto",
+          "name": "Qwen Pool (Auto)",
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          },
+          "capabilities": {
+            "tools": true
+          }
+        },
+        "bulk": {
+          "modelID": "qwenpool/bulk",
+          "name": "Qwen Pool (Bulk mechanical)",
+          "limit": {
+            "context": 32768,
+            "output": 2048
+          },
+          "capabilities": {
+            "tools": false
+          }
+        },
+        "critical": {
+          "modelID": "qwenpool/critical",
+          "name": "Qwen Pool (Critical)",
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          },
+          "capabilities": {
+            "tools": true
+          }
+        }
+      }
+    }
+  }
+}
