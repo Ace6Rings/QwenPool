@@ -147,12 +147,16 @@ class Suite(unittest.TestCase):
         got=subprocess.run(cmd,input=pool.as_json({"op":"shell","command":"echo no"}),capture_output=True,timeout=8);self.assertNotEqual(got.returncode,0)
         self.assertEqual(call_http(h.server_port,"POST","/rpc",{"op":"status"})[0],401)
     def test_strict_ssh_argv_and_private_hosts(self):
-        c,p=self.coordinator([]);ident=self.root/"identity";ident.write_text("synthetic identity")
+        c,p=self.coordinator([]);ident=self.root/"identity";ident.write_text("synthetic identity");ident.chmod(0o600)
         _,fp=pool.ssh_key(KEY)
         d={"label":"Mock SSH","host":"127.0.0.1","port":2222,"username":"fixture","identity":str(ident),"host_key":KEY,"verified_fingerprint":fp,"projects":["fixture"],"owner_confirmed":True}
         with self.assertRaises(pool.PoolError):c.add_remote(dict(d,host="8.8.8.8"))
         with self.assertRaises(pool.PoolError):c.add_remote(dict(d,verified_fingerprint="SHA256:wrong"))
-        id=c.add_remote(d)["id"];args=c.ssh_argv(c.nodes[id])
+        id=c.add_remote(d)["id"]
+        if os.name=="nt":args=c.ssh_argv(c.nodes[id])
+        else:
+            from unittest.mock import patch
+            with patch("pool.trusted_posix_executable",return_value=str(Path(sys.executable).resolve())):args=c.ssh_argv(c.nodes[id])
         self.assertEqual(args[-1],"qwen-pool-rpc");self.assertIn("Ciphers="+pool.SSH_AEAD_CIPHERS,args);self.assertIn("StrictHostKeyChecking=yes",args);self.assertIn("ClearAllForwardings=yes",args);self.assertIn("BatchMode=yes",args);self.assertIn("IdentityAgent=none",args);self.assertEqual(c.nodes[id].known_hosts.read_text(),"[127.0.0.1]:2222 "+KEY+"\n")
     def test_heartbeat_offline(self):
         w=self.worker("one");self.online(w);c,p=self.coordinator([("A",w)]);n=next(iter(c.nodes.values()));self.assertEqual(c.status(n),"online")

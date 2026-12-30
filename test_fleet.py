@@ -148,6 +148,7 @@ class FleetSuite(unittest.TestCase):
         f.job("auto","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
         n.local_rpc=original;f.c.ping(n);f.job("auto","restored-link",max_tokens=16);self.assertEqual(f.got("restored-link")[0],"offline")
         f.job("auto","other-project",project="other",max_tokens=16);self.assertEqual(f.got("other-project")[0],"peerOther")
+        f.c.ping(f.nodes["peerOther"]) # refresh after completion invalidates stale health; deterministic fixture
         gw=server(f.c,"gateway");f.servers.append(gw)
         st,b,_=call_http(gw.server_port,"GET","/api/caller-state",token=f.projects["fixture"]["token"])
         self.assertEqual(st,200);state=json.loads(b);self.assertNotIn("peerOther",state["models"]);self.assertTrue(all(j["project"]=="fixture" for j in state["jobs"]))

@@ -88,7 +88,7 @@ class Onboarding014(unittest.TestCase):
  def test_enrollment_expired_and_session_reuse_registration(self):
   f=Fleet()
   try:
-   f.project("fixture");ident=f.root/"fixture-id";ident.write_text("synthetic path only")
+   f.project("fixture");ident=f.root/"fixture-id";ident.write_text("synthetic path only");ident.chmod(0o600)
    _,fp=pool.ssh_key(OTHER);req={"label":"fixture","host":"127.0.0.1","port":2222,"username":"fixture","identity":str(ident),"host_key":OTHER,"verified_fingerprint":fp,"projects":["fixture"],"owner_confirmed":True}
    now=int(time.time());nonce="a"*64
    with self.assertRaises(pool.PoolError):f.c.add_remote(dict(req,enrollment={"nonce":nonce,"expires":now-1}))

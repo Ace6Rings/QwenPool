@@ -45,7 +45,7 @@ class Security013(unittest.TestCase):
             status,raw,_=future.result(5);self.assertIn(status,{401,409})
         self.assertNotIn(rotated["token"],c.path.read_text())
     def test_legacy_shared_token_invalidated_without_migration(self):
-        path=self.f.root/"legacy";path.mkdir()
+        path=self.f.root/"legacy";path.mkdir(mode=0o700)
         raw="x"*43
         pool.atomic_json(path/"coordinator.json",{"projects":[{"id":"old","scope":"fixture","enabled":True,"token":raw}],"workers":[]})
         c=pool.Coordinator(path,0)
@@ -120,9 +120,11 @@ class Security013(unittest.TestCase):
         self.assertNotIn("principal",w.status());self.assertNotIn("audit",w.status())
         self.assertEqual(call_http(h.server_port,"POST","/api/host/callers/revoke",{"id":cid,"confirmed":True},xtoken=w.ui)[0],200)
         self.assertEqual(w.rpc({"op":"poll","id":jid})["state"],"cancelled")
-        self.assertFalse(w.rpc(dict(payload,id=str(uuid.uuid4())))["accepted"])
+        self.assertFalse(w.rpc(dict(payload,id=str(uuid.uuid4())))["accepted"]) # stale epoch
+        self.assertFalse(w.rpc(dict(payload,id=str(uuid.uuid4()),capability_epoch=w.capability_epoch))["accepted"]) # fresh epoch, still denied
         w.restore_local_caller({"id":cid,"confirmed":True})
-        new=str(uuid.uuid4());self.assertTrue(w.rpc(dict(payload,id=new))["accepted"])
+        self.assertFalse(w.rpc(dict(payload,id=str(uuid.uuid4())))["accepted"]) # stale epoch after restore
+        new=str(uuid.uuid4());self.assertTrue(w.rpc(dict(payload,id=new,capability_epoch=w.capability_epoch))["accepted"])
         self.assertEqual(w.rpc({"op":"poll","id":new})["state"],"approval")
         w.revoke_local_project({"project":"fixture","confirmed":True})
         self.assertEqual(w.rpc({"op":"poll","id":new})["state"],"cancelled")
@@ -188,7 +190,7 @@ class Security013(unittest.TestCase):
             prefix=(root/rel).read_text()[:500]
             self.assertIn("SPDX-License-Identifier: AGPL-3.0-only",prefix,name)
             self.assertIn("Author/Maintainer: Ace6Rings (AI-assisted development)",prefix,name)
-        self.assertEqual(pool.VERSION,"0.1.4")
+        self.assertEqual(pool.VERSION,"0.1.5")
     def test_caller_signout_reset_and_pending_checkbox_revision_static(self):
         root=Path(pool.__file__).resolve().parent
         caller=(root/"caller.html").read_text();worker=(root/"worker.html").read_text()

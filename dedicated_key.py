@@ -33,14 +33,8 @@ def verify_private_parent(path):
 def trusted_ssh_keygen():
     # Do not use PATH, shell, arbitrary executables, or downloads.
     if os.name=="nt":raise KeyErrorLocal("Native Windows private ACL verification required first")
-    p=Path("/usr/bin/ssh-keygen")
-    for q in (p.parent.parent,p.parent,p):
-        st=q.lstat()
-        if stat.S_ISLNK(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:
-            raise KeyErrorLocal("System OpenSSH executable or directory is not verified root-owned and non-writeable")
-    st=p.lstat()
-    if not stat.S_ISREG(st.st_mode) or not os.access(p,os.X_OK):raise KeyErrorLocal("Trusted system OpenSSH key generator unavailable")
-    return str(p)
+    try:return pool.trusted_posix_executable("/usr/bin/ssh-keygen")
+    except OSError:raise KeyErrorLocal("System OpenSSH executable or directory is not verified root-owned and non-writeable") from None
 
 def validate_key_file(p,private):
     st=p.lstat()

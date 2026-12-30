@@ -13,7 +13,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Build wheel download redirects are refused")
 OPENER=urllib.request.build_opener(NoRedirect())
 def platform_rows(name):
-    data=json.loads((ROOT/"build_wheels.lock.json").read_text())
+    data=json.loads((ROOT/"build_wheels.lock.json").read_text(encoding="utf-8"))
     rows=[x for x in data["wheels"] if name in x["platforms"]]
     if not rows:raise ValueError("Unsupported build platform")
     for r in rows:

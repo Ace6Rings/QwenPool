@@ -1,4 +1,4 @@
-# Qwen Pool 0.1.4
+# Qwen Pool 0.1.5 candidate
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 
 **Private, opt-in inference swarm for local AI models.** A coordinator routes independent requests across available consenting PCs. Each contributor runs their own resident model and can see, approve, pause, or revoke its use. Callers select model/effort/lane, not machines. No split-model inference, remote shell, telemetry, new account service, or public AI endpoint.
@@ -28,11 +28,11 @@ Disable a caller/project to block new requests and cancel existing work; re-enab
 
 Every host can review their own pending and active input context in the authenticated worker UI, including the **paired coordinator's authorized caller label/ID**, project, model alias, lane and purpose. Labels are coordinator assertions within a trusted pairing, not independent legal identity verification. Pending/active text stays in RAM; the bounded host-only metadata audit records name/ID, project, model, lane, fixed safe purpose label, receive/start/end/estimated duration/status. No automatic prompt-content or raw token persistence in audit. Owner config controls audit retention (default 200 entries/7 days, configurable 10–2000 and 1–30 days), clear deletes past records; active jobs may record end status later. Idle maintenance persists pruning. Worker models may have their own logs; configure those separately. Purpose is a predefined category, not arbitrary secret text.
 
-Startup is paused. Host can approve each pending job or explicitly remember a reviewed caller for later time-limited automatic approval; timed consent applies only to individually remembered callers of approved projects, not new callers. The host can locally deny/revoke a caller, revoke a project, or pause/revoke the whole worker. Restore a deny entry only reopens per-job review; local project re-grant requires explicit permission changes. A stale settings form cannot silently undo a revoke. Pending/active work is cancelled and further retained result/events suppressed where possible. Data already transmitted to a host or caller cannot be recalled. Stale coordinator health may permit one SSH-encrypted submission to reach a newly revoked host before rejection; such a submission does not authorize new inference. Model runtime GPU cancellation behavior varies; timeout interrupts the app's own connection, then pauses worker until owner confirms its engine is ready.
+Startup is paused. A worker settings change is committed to memory only after the complete prospective record is saved; failed writes preserve the prior settings, pause the worker and require a successful reviewed save before resuming. If a revocation cannot be saved, it is still applied in the running process, current work is suppressed/cancelled, and the app reports that saved settings/credentials may be older. Resolve storage and save the reviewed restrictive settings before restart. Host can approve each pending job or explicitly remember a reviewed caller for later time-limited automatic approval; timed consent applies only to individually remembered callers of approved projects, not new callers. The host can locally deny/revoke a caller, revoke a project, or pause/revoke the whole worker. Restore a deny entry only reopens per-job review; local project re-grant requires explicit permission changes. A stale settings form cannot silently undo a revoke. Pending/active work is cancelled and further retained result/events suppressed where possible. Data already transmitted to a host or caller cannot be recalled. Stale coordinator health may permit one SSH-encrypted submission to reach a newly revoked host before rejection; such a submission does not authorize new inference. Model runtime GPU cancellation behavior varies; timeout interrupts the app's own connection, then pauses worker until owner confirms its engine is ready.
 
 ## Heterogeneous fleet and swarm skill
 
-Up to **32 PCs**, one active inference slot per participating PC, up to 64 active/queued coordinator jobs. All endpoints must run the same protocol version 0.1.4; prior versions are incompatible. Submit includes the exact version and worker's opaque capability revision observed during heartbeat, so changed in-app model/permissions/settings reject stale dispatch before inference. This is not automatic detection of a model engine silently changed outside Qwen Pool; owner must pause and reverify after changing their runtime. No pooled model tensors or unmanaged concurrent GPU requests.
+Up to **32 PCs**, one active inference slot per participating PC, up to 64 active/queued coordinator jobs. All endpoints must run the same protocol version 0.1.5; prior versions are incompatible. Submit includes the exact version and worker's opaque capability revision observed during heartbeat, so changed in-app model/permissions/settings reject stale dispatch before inference. This is not automatic detection of a model engine silently changed outside Qwen Pool; owner must pause and reverify after changing their runtime. No pooled model tensors or unmanaged concurrent GPU requests.
 
 - **Interactive / qwenpool/auto:** choose fastest estimated eligible available finish. Default max output 512.
 - **Bulk / qwenpool/bulk:** necessary bounded repetitive or low-difficulty work; prefer an adequate slower or bulk-only node so stronger PCs can handle harder/critical tasks. Send independent long tasks early. Default max output 1024.
@@ -93,7 +93,7 @@ Use the following in a terminal, after setting QWEN_POOL_CALLER_KEY securely in 
 
 Choose an ID returned by /v1/models (the list is filtered to the token's own permissions). Do not paste the bearer into source or commit it. Clients may optionally supply pool_session_id as an opaque 16–64 character ASCII letter/digit/underscore/hyphen identifier (never put prompt text or credentials in it). Each successful request can remember a suitable worker for up to 180 seconds within the same authenticated caller/project/grant epoch/model scope. It is bounded to 1,024 in-memory salted-hash entries, not persisted or forwarded to the backend, and does not override capacity, authorization, quality, queue or ETA. Fallback is normal when the prior worker is busy/offline or materially slower; it does not guarantee model cache reuse. The browser uses a new random session ID per new chat. Use synthetic smoke first and confirm host approval, correct response and audit entry; then use your harness's existing per-project tool approvals. The included OpenCode configuration is a mergeable example, not a claim that every OpenAI SDK or coding harness is supported.
 
-## Easier onboarding (v0.1.4 candidate)
+## Easier onboarding
 
 **Caller / coding harness:** after signing in with your individual caller token, expand **Connect a coding harness**. Copy or download the token-free OpenCode V2 provider fragment generated from your own authorized available model aliases. The fragment never includes the bearer. Review and merge it manually into the explicitly selected project's existing `opencode.json`; do not replace unrelated settings. No installer or global config changes are made. If no approved models are online, go online with the worker owner and export again. The existing enforcement still checks owner consent and request limits. A model's advertised limits are not a guarantee that a specific worker meets every capability.
 
@@ -124,7 +124,7 @@ See THIRD_PARTY_NOTICES.md and build_wheels.lock.json. With trusted native CPyth
 
 ## Security boundaries and validation
 
-No formal security certification. This is a small private trusted-coordinator MVP; one worker should authorize one trusted coordinator key/domain, not mutually distrustful coordinators. Peer's legal identity is not independently authenticated by worker; the local owner reviews the paired coordinator's named grant metadata. No public app/service is running. No cross-device real hardware, actual user's local files, friends, credentials or T3 installation were accessed during development. Synthetic tests cover scope/auth, caller rotation, host metadata privacy, revocation, heterogeneous scheduling/queue/heartbeat/failure, total deadline and actual restricted loopback SSH. See TEST_REPORT.md. The optional browser smoke requires installed Chromium; visual validation remains separate. The native Linux candidate passed independent executable console quickstart including demo-model, coordinator, worker, SSE, consent and restricted relay entrypoint. Native Windows and real cross-device tests remain pending.
+No formal security certification. This is a small private trusted-coordinator MVP; one worker should authorize one trusted coordinator key/domain, not mutually distrustful coordinators. Peer's legal identity is not independently authenticated by worker; the local owner reviews the paired coordinator's named grant metadata. No public app/service is running. No cross-device real hardware, actual user's local files, friends, credentials or T3 installation were accessed during development. Synthetic tests cover scope/auth, caller rotation, host metadata privacy, revocation, heterogeneous scheduling/queue/heartbeat/failure, total deadline and actual restricted loopback SSH. See TEST_REPORT.md and CHECKLIST_DISPOSITION.md. The optional browser smoke requires installed Chromium; visual validation remains separate. The native Linux candidate passed independent executable console quickstart including demo-model, coordinator, worker, SSE, consent and restricted relay entrypoint. Native Windows and real cross-device tests remain pending.
 
 Model engine is trusted local software chosen by owner; engine logs, model weights/license and exact token enforcement are its own. App normalizes output caps and checks context estimates but does not claim OS GPU/memory resource enforcement. A trusted peer sees submitted text, including tool context. Avoid secrets, unauthorized private school/work data, and any unapproved project sharing. A folder label is not a sandbox. Output is untrusted data; do not accept model text as authorization. Private model API settings/local RPC secret are account-local config, not telemetry; protect your OS account. No credential in app audit or public source package.
 
@@ -138,3 +138,48 @@ The candidate includes a read-only synthetic GitHub Actions matrix for Linux/Win
     python ssh_fixture.py
 
 Real OpenSSH isolated fixture uses throwaway local keys; it does not enable or edit the host SSH service.
+
+
+### OS and loopback hardening (candidate; native test gate)
+
+The app deliberately rejects unverified state directories and files rather than
+altering their permissions. Linux requires current-account-only state/pin/key
+paths, owner-private leaf directories, and non-shared writable ancestors
+(sticky system temporary directories are permitted). Windows requires local
+NTFS persistent ACLs with an owner matching the current account; the candidate
+native checker permits basic allow entries only for that account, SYSTEM and
+Administrators, checks the parent as well as the leaf, rejects ambiguous ACLs
+and reparse points, and does not modify ACLs. Do not place state in shared,
+sync, network, or elevated account folders. **Native Windows checks and
+exclusive socket binding still require disposable Windows validation** before
+a native release; automatic Windows key generation remains disabled. Arbitrary
+local same-account processes, administrators and the operating system remain
+trusted. A PIN or bearer is not an OS user boundary.
+
+System SSH and ssh-keygen on Linux require a root-owned, non-writable
+executable and chain to the resolved path; safe distro symlinks can resolve
+to an ordinary executable, but UID-remapped containers intentionally fail
+closed. Windows uses the system OpenSSH path; its publisher signature and
+remote restrictions must be verified natively. Secret state writes use
+bounded retry only for Windows sharing/lock violations; a failed audit pauses
+the worker, preserves pending metadata in memory, and suppresses unreleased
+result/events. A corrupt existing audit is preserved until explicit Clear.
+The app retains metadata under the local retention policy; prompts, tool
+context and results are transient application memory, not guaranteed secure
+erasure, and the configured model/runtime or operating system may independently
+log, cache or page data. Caller identity/label is asserted by the paired,
+trusted coordinator, not cryptographically established as an individual's
+legal identity.
+
+The three role listeners remain 127.0.0.1-only. Public CLI ports are 1–65535;
+coordinator admin and caller ports must differ. Windows sets
+SO_EXCLUSIVEADDRUSE before bind. Each request has a five-second absolute header
+deadline and, after authentication, a 15-second body deadline; no keepalive,
+chunked request body or Expect/100-continue negotiation. Content-Length must
+be bounded decimal digits. Repeated wrong credentials receive a bounded
+failure-response throttle, without locking out valid credentials from the
+same loopback address. Connection caps and short deadlines mitigate slow
+local clients, not a malicious local transport flood; never expose these
+listeners directly to the public Internet.
+
+Official Windows API references: https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getnamedsecurityinfow and https://learn.microsoft.com/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse .

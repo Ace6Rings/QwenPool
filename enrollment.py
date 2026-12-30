@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse,hashlib,json,re,secrets,sys,time
 from pathlib import Path
 import pool
-from pairing_info import restricted_line
+from pairing_info import restricted_line,read_public_key
 
 TTL=900
 class EnrollmentError(ValueError):pass
@@ -21,10 +21,7 @@ def read_file(path):
     if len(raw)>32768:raise EnrollmentError("Enrollment file too large")
     try:return json.loads(raw.decode("utf-8"),object_pairs_hook=strict_keys,parse_constant=lambda _: (_ for _ in ()).throw(EnrollmentError("Invalid value")))
     except (ValueError,UnicodeError):raise EnrollmentError("Invalid enrollment JSON") from None
-def read_public(path):
-    with Path(path).open("rb") as f:raw=f.read(4097)
-    if len(raw)>4096:raise EnrollmentError("Public key too large")
-    return pool.ssh_key(raw.decode("ascii").strip())[0]
+def read_public(path):return read_public_key(path)
 def write_new(path,d):
     # All files public only, still never overwrite by design.
     raw=(json.dumps(d,indent=2,sort_keys=True)+"\n").encode("utf-8")
@@ -63,6 +60,7 @@ def prefill(req,res,independent_fingerprint,now=None):
     if independent_fingerprint!=expected["fingerprint"]:raise EnrollmentError("Independent fingerprint mismatch")
     return {"enrollment_nonce":req["nonce"],"enrollment_expires":req["expires"],"host":res["host"],"port":res["port"],"username":res["username"],"host_key":res["host_key"],"verified_fingerprint":res["fingerprint"],"projects":res["projects"],"owner_confirmed":False}
 def main(argv=None):
+    if hasattr(sys.stdout,"reconfigure"):sys.stdout.reconfigure(encoding="utf-8")
     p=argparse.ArgumentParser(description=__doc__)
     s=p.add_subparsers(dest="action",required=True)
     q=s.add_parser("request");q.add_argument("--coordinator-ip",required=True);q.add_argument("--coordinator-public-key",required=True);q.add_argument("--projects",nargs="+",required=True);q.add_argument("--output",required=True)
