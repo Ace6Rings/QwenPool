@@ -32,6 +32,12 @@
     ".gitignore",
     "native_fixture.py",
     "runtime-notices/tcl-9.0.5-license.terms",
-    "runtime-notices/tk-9.0.5-license.terms"
+    "runtime-notices/tk-9.0.5-license.terms",
+    "onboarding.py",
+    "enrollment.py",
+    "test_onboarding_014.py",
+    "dedicated_key.py",
+    "test_swarm_014.py",
+    ".github/workflows/ci.yml"
   ]
 }

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
+name: Synthetic regression
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # official v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # official v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Synthetic source regressions (no real models or peers)
+        run: python -m unittest -v test_pool test_fleet test_security_013 test_onboarding_014 test_swarm_014
+      - name: Source entry point
+        run: python entry.py --version

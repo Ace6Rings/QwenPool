@@ -1,4 +1,4 @@
-# Qwen Pool 0.1.3 — verification
+# Qwen Pool 0.1.4 candidate — verification
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 
 **Environment:** isolated Linux cloud workspace, Python 3.12.16, OpenSSH client and server available, Node.js 24.24.0. No friend's machine, user hardware, actual T3/OpenCode installation, production repo or local model credentials were accessed for testing.
@@ -53,3 +53,10 @@ All 42/42 source tests passed in 15.510 seconds, including the new build downloa
 - Native PyInstaller x86-64 one-directory ELF build (Linux glibc 2.41 build environment, Python 3.12.16); unsigned; compatible OS libraries required. `--version` passed.
 - `python3 native_fixture.py path/to/qwenpool`: independent frozen demo-model, worker, coordinator, and relay subprocesses; real loopback HTTP, owner login, named caller, explicit host approval, streaming SSE, audit isolation and shell refusal. Fixed synthetic response received, no real model ran. No real hosts, public ports or personal files accessed.
 - GUI rendering is not verified in this cloud environment; Chromium's executable is missing. Native Windows build and test must take place on Windows. No claims of signed binaries or cross-platform ABI compatibility.
+
+## v0.1.4 candidate status (unreleased)
+
+- The prior 42 source tests remain, plus 14 onboarding and 7 swarm audit tests (63 total) passed in 18.299 seconds. New cases cover token-free scoped config export, child-only token environment and cancellation, enrollment public metadata expiry/nonce reuse, mocked private keygen and no overwrite, version/capability revision drift, malformed ACK fail-closed and definite reject fallback, strict IP/HTTP/CSP, lane admission before stream, and scoped bounded session affinity.
+- Actual restricted local OpenSSH fixture passed again after SSH path hardening, exact protocol/revision stamp change, and the AEAD-only cipher allowlist. Debug negotiation recorded chacha20-poly1305@openssh.com in both server-to-client and client-to-server directions; only cipher names were reported. All three UI script syntax and reference-ID checks passed. No private key generation was performed through the new helper because the cloud system executable owner is UID-remapped and the production root-owner gate correctly refuses it. Native Windows ACL/signature checks are unverified; automatic key generation on Windows is intentionally unavailable.
+- Linux/Windows GitHub Actions source regression workflow staged, not pushed or run. Native executables for v0.1.4 have not been built or signed; current published 0.1.3 artifacts are unchanged. No real host, actual model, actual T3 runtime, external release or personal file access.
+- RPC uses the OpenSSH authenticated encrypted transport and an explicit ChaCha20-Poly1305/AES-GCM cipher allowlist, not a separate application AEAD or cryptographic replay envelope. No automatic key rotation is provided. Native Windows cipher interoperability remains unverified. Enrollment requests are unsigned public metadata, and the per-process nonce guard is not durable or a cryptographic trust assertion. App capability revision protects in-app setting drift only. Socket-close cancellation is not proof the backend GPU stopped.

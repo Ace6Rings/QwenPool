@@ -5,11 +5,13 @@
 from __future__ import annotations
 import argparse, base64, concurrent.futures, hashlib, http.client, ipaddress, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, uuid, webbrowser
 from dataclasses import dataclass, field
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION="0.1.3"
+VERSION="0.1.4"
+SSH_AEAD_CIPHERS="chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"
 MAX_REQUEST=6*1024*1024
 MAX_RESULT=12*1024*1024
 MAX_EVENTS=16384
@@ -19,7 +21,7 @@ TERMINAL={"done","failed","declined","cancelled","expired"}
 PURPOSES={"chat","code","test","docs","data","review","planning","mechanical","interactive","critical","other"}
 INTERNAL_CALLER_ID="00000000-0000-4000-8000-000000000001"
 INTERNAL_CALLER_NAME="Synthetic internal fixture"
-ALLOWED_FIELDS={"model","messages","stream","stream_options","tools","tool_choice","parallel_tool_calls","max_tokens","max_completion_tokens","temperature","top_p","top_k","min_p","seed","stop","frequency_penalty","presence_penalty","response_format","reasoning_effort","extra_body","pool_purpose"}
+ALLOWED_FIELDS={"model","messages","stream","stream_options","tools","tool_choice","parallel_tool_calls","max_tokens","max_completion_tokens","temperature","top_p","top_k","min_p","seed","stop","frequency_penalty","presence_penalty","response_format","reasoning_effort","extra_body","pool_purpose","pool_session_id"}
 # Extra body may not override endpoint, auth, prompt, or model; forbid unknown keys by default.
 class PoolError(Exception):
     def __init__(self,msg,status=400):
@@ -95,6 +97,7 @@ def validate_request(data):
             if k in data and data[k]!=v:raise PoolError("Conflicting extra_body option: "+k)
             data.setdefault(k,v)
     if "pool_purpose" in data and (not isinstance(data["pool_purpose"],str) or data["pool_purpose"] not in PURPOSES):raise PoolError("Unsupported task purpose label")
+    if "pool_session_id" in data and (not isinstance(data["pool_session_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",data["pool_session_id"])):raise PoolError("pool_session_id must be an opaque 16–64 character identifier")
     effort=data.get("reasoning_effort","auto")
     if effort not in {"auto","off","none","low","medium","high"}:raise PoolError("Unknown reasoning effort")
     if "max_tokens" not in data:
@@ -140,6 +143,7 @@ def uuidstr(v):
 
 def valid_ip(v):
     try:
+        if not isinstance(v,str) or not v or "%" in v or any(c.isspace() or ord(c)<32 or ord(c)==127 for c in v):raise ValueError()
         ip=ipaddress.ip_address(v)
         nets=[ipaddress.ip_network(x) for x in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","127.0.0.0/8","fd00::/8","::1/128")]
         if not any(ip in n for n in nets): raise ValueError()
@@ -252,7 +256,7 @@ class Worker:
         if self.config_path.exists():
             self.config.update(from_json(self.config_path.read_bytes()))
         else: atomic_json(self.config_path,self.config)
-        self.settings_revision=0;self.audit_path=root/"audit.json";self.audit=[];self.audit_error="";self.maintenance_stop=threading.Event();self.maintenance_thread=None;self.maintenance_interval=30
+        self.settings_revision=0;self.capability_epoch=secrets.token_hex(16);self.audit_path=root/"audit.json";self.audit=[];self.audit_error="";self.maintenance_stop=threading.Event();self.maintenance_thread=None;self.maintenance_interval=30
         if self.audit_path.exists():
             try:
                 old=from_json(self.audit_path.read_bytes())
@@ -367,7 +371,7 @@ class Worker:
         with self.lock:
             self.expire()
             active=self.jobs.get(self.active)
-            return {"version":VERSION,"state":"busy" if active else ("paused" if self.paused else "online"),"accepting":not self.paused and self.config["consent"] and bool(self.config["model"]) and bool(self.config["projects"]),"projects":self.config["projects"],"max_tokens":self.config["max_tokens"],"active":active.id if active else None,"active_state":active.state if active else None,"alias":self.config["alias"],"tools":self.config["tools"],"efforts":self.config["efforts"],"context":self.config["context"],"estimated_tps":self.observed_tps or self.config["estimated_tps"],"observed_tps":self.observed_tps,"declared_ttft":self.config["declared_ttft"],"observed_ttft":self.observed_ttft,"observed_decode_tps":self.observed_decode_tps,"observed_prompt_tokens":self.observed_prompt_tokens,"memory_budget_mib":self.config["memory_budget_mib"],"task_modes":self.config["task_modes"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"]}
+            return {"version":VERSION,"capability_epoch":self.capability_epoch,"state":"busy" if active else ("paused" if self.paused else "online"),"accepting":not self.paused and self.config["consent"] and bool(self.config["model"]) and bool(self.config["projects"]),"projects":self.config["projects"],"max_tokens":self.config["max_tokens"],"active":active.id if active else None,"active_state":active.state if active else None,"alias":self.config["alias"],"tools":self.config["tools"],"efforts":self.config["efforts"],"context":self.config["context"],"estimated_tps":self.observed_tps or self.config["estimated_tps"],"observed_tps":self.observed_tps,"declared_ttft":self.config["declared_ttft"],"observed_ttft":self.observed_ttft,"observed_decode_tps":self.observed_decode_tps,"observed_prompt_tokens":self.observed_prompt_tokens,"memory_budget_mib":self.config["memory_budget_mib"],"task_modes":self.config["task_modes"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"]}
     def state(self):
         with self.lock:
             s=self.status()
@@ -409,7 +413,7 @@ class Worker:
             if key: self.config["local_api_key"]=key
             elif d.get("clear_key") is True:self.config["local_api_key"]=""
             self.config["approved_callers"]=[x for x in self.config["approved_callers"] if x["project"] in projects]
-            atomic_json(self.config_path,self.config); self.paused=True; self.session_until=0;self.settings_revision+=1;self.save_audit()
+            atomic_json(self.config_path,self.config); self.paused=True; self.session_until=0;self.settings_revision+=1;self.capability_epoch=secrets.token_hex(16);self.save_audit()
             self.observed_tps=self.observed_ttft=self.observed_decode_tps=self.observed_prompt_tokens=None
             return self.state()
     def pause(self,revoke=False):
@@ -456,6 +460,8 @@ class Worker:
             self.expire()
             if op=="status": return self.status()
             if op=="submit":
+                if d.get("protocol_version")!=VERSION:raise PoolError("Submit protocol incompatible",409)
+                if d.get("capability_epoch")!=self.capability_epoch:return {"accepted":False,"reason":"Worker capability revision changed; refresh required"}
                 jid=uuidstr(d.get("id"));name=project_name(d.get("project"))
                 req=validate_request(d.get("request"))
                 principal=principal_record(d.get("principal"),name,lane_for(req["model"]))
@@ -539,7 +545,7 @@ class Worker:
     @staticmethod
     def infer(j,config,emit,cancelled):
         host,port=local_url(config["endpoint"])
-        req=dict(j.request); requested_model=req["model"]; req["model"]=config["model"];req.pop("pool_purpose",None)
+        req=dict(j.request); requested_model=req["model"]; req["model"]=config["model"];req.pop("pool_purpose",None);req.pop("pool_session_id",None)
         effort=effort_for(req)
         if effort=="auto":req.pop("reasoning_effort",None)
         elif effort=="off":req["reasoning_effort"]="none"
@@ -655,9 +661,13 @@ class Coordinator:
         self.config["reserved_critical_slots"]=reserve
         headroom=self.config.get("critical_admission_slots",4)
         self.config["critical_admission_slots"]=headroom if type(headroom)is int and 0<=headroom<=16 else 4
+        interactive=self.config.get("interactive_admission_slots",4)
+        self.config["interactive_admission_slots"]=interactive if type(interactive)is int and 0<=interactive<=16 else 4
         # Versions before individual grants stored a raw shared project token.
         # Intentionally invalidate it; never silently migrate it to a person.
         self.config.setdefault("callers",[])
+        self.enrollment_nonces={} # local session guard, not cryptographic trust
+        self.affinity=OrderedDict();self.affinity_salt=secrets.token_bytes(32)
         migration=False
         for p in self.config.get("projects",[]):
             if "token" in p:p.pop("token");migration=True
@@ -678,7 +688,8 @@ class Coordinator:
             self.nodes[n.id]=n
             return
         key,fp=ssh_key(d["host_key"])
-        node=Remote(d["id"],d["label"],d["host"],d["port"],d["username"],d["identity"],key,fp,d["projects"])
+        host=valid_ip(d["host"])
+        node=Remote(d["id"],d["label"],host,d["port"],d["username"],d["identity"],key,fp,d["projects"])
         kh=self.root/"known_hosts"/(node.id+".txt");kh.parent.mkdir(parents=True,exist_ok=True)
         target=node.host if node.port==22 else "["+node.host+"]:"+str(node.port)
         kh.write_text(target+" "+key+"\n",encoding="ascii")
@@ -782,6 +793,7 @@ class Coordinator:
         username=require_text(d.get("username"),"dedicated SSH username",64)
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}",username):raise PoolError("Use a dedicated non-admin account name")
         identity=require_text(d.get("identity"),"private key file path",1024)
+        if any(ch in identity for ch in ("%","$",chr(34),chr(10),chr(13),chr(0))):raise PoolError("Identity path contains SSH configuration expansion characters")
         if not Path(identity).is_file():raise PoolError("Select an existing dedicated private key file (never upload it)")
         if not Path(identity).is_absolute():raise PoolError("Specify an absolute identity path")
         key,fp=ssh_key(d.get("host_key"))
@@ -790,11 +802,18 @@ class Coordinator:
         if not isinstance(projects,list) or not projects or len(projects)>32:raise PoolError("Choose one or more project identifiers")
         projects=list(dict.fromkeys(project_name(x) for x in projects))
         with self.lock:
+            if "enrollment" in d:
+                stamp=d["enrollment"];now=int(time.time())
+                if not isinstance(stamp,dict) or set(stamp)!={"nonce","expires"} or not isinstance(stamp["nonce"],str) or not re.fullmatch(r"[a-f0-9]{64}",stamp["nonce"]) or type(stamp["expires"])is not int or not now<=stamp["expires"]<=now+900:raise PoolError("Enrollment prefill expired or invalid; renew request",409)
+                self.enrollment_nonces={k:v for k,v in self.enrollment_nonces.items() if v>=now}
+                if stamp["nonce"] in self.enrollment_nonces:raise PoolError("Enrollment request already applied in this coordinator session",409)
+                if len(self.enrollment_nonces)>=256:raise PoolError("Enrollment session capacity reached; wait for expiry",409)
             if any(x not in self.projects for x in projects):raise PoolError("Create project permission first")
             if any(n.host==host and n.port==port and n.username==username for n in self.nodes.values()):raise PoolError("SSH worker already registered")
             if len(self.nodes)>=32:raise PoolError("At most 32 workers")
             record={"id":str(uuid.uuid4()),"label":label,"host":host,"port":port,"username":username,"identity":identity,"host_key":key,"projects":projects}
             self._load_remote(record);self.config["workers"].append(record);self.save();self.wake.set()
+            if "enrollment" in d:self.enrollment_nonces[d["enrollment"]["nonce"]]=d["enrollment"]["expires"]
             return {"id":record["id"],"fingerprint":fp}
     def remove_remote(self,d):
         with self.lock:
@@ -804,15 +823,30 @@ class Coordinator:
             del self.nodes[n.id];self.config["workers"]=[w for w in self.config["workers"] if w["id"]!=n.id];self.save()
             return {"ok":True}
     def ssh_argv(self,n):
-        executable=shutil.which("ssh")
-        if not executable:raise PoolError("OpenSSH client not installed")
+        # Fixed OS-supplied path instead of PATH lookup. Platform signature
+        # verification is a separate deployment gate.
+        if os.name=="nt":
+            import ctypes
+            buf=ctypes.create_unicode_buffer(32768)
+            length=ctypes.windll.kernel32.GetSystemDirectoryW(buf,len(buf))
+            if not 0<length<len(buf):raise PoolError("Windows system directory unavailable")
+            exe=Path(buf.value)/"OpenSSH"/"ssh.exe"
+        else:exe=Path("/usr/bin/ssh")
+        if not exe.is_file() or exe.is_symlink():raise PoolError("System OpenSSH client unavailable")
+        if os.name!="nt":
+            st=exe.stat()
+            if st.st_uid==os.geteuid() or st.st_mode&0o022 or not os.access(exe,os.X_OK):raise PoolError("System OpenSSH executable ownership or permissions unverified")
+        executable=str(exe)
+        host=valid_ip(n.host)
+        for path in (n.identity,str(n.known_hosts)):
+            if not Path(path).is_absolute() or any(ch in path for ch in ("%","$",chr(34),chr(10),chr(13),chr(0))):raise PoolError("SSH key path contains configuration expansion characters")
         null="NUL" if os.name=="nt" else "/dev/null"
         # Explicitly ignore user SSH config and prohibit forwarding, passwords,
         # agent use, proxies and arbitrary remote shell commands.
-        opts={"StrictHostKeyChecking":"yes","UserKnownHostsFile":'"'+str(n.known_hosts).replace("\\","/")+'"',"GlobalKnownHostsFile":null,"BatchMode":"yes","IdentitiesOnly":"yes","IdentityAgent":"none","ClearAllForwardings":"yes","ForwardAgent":"no","ForwardX11":"no","RequestTTY":"no","PermitLocalCommand":"no","ProxyCommand":"none","ProxyJump":"none","ConnectTimeout":"4","PasswordAuthentication":"no","KbdInteractiveAuthentication":"no","PreferredAuthentications":"publickey","HostKeyAlgorithms":"ssh-ed25519","LogLevel":"ERROR"}
+        opts={"Ciphers":SSH_AEAD_CIPHERS,"StrictHostKeyChecking":"yes","UpdateHostKeys":"no","VerifyHostKeyDNS":"no","UserKnownHostsFile":'"'+str(n.known_hosts).replace("\\","/")+'"',"GlobalKnownHostsFile":null,"BatchMode":"yes","IdentitiesOnly":"yes","IdentityAgent":"none","ClearAllForwardings":"yes","ForwardAgent":"no","ForwardX11":"no","RequestTTY":"no","PermitLocalCommand":"no","ProxyCommand":"none","ProxyJump":"none","ConnectTimeout":"4","PasswordAuthentication":"no","KbdInteractiveAuthentication":"no","PreferredAuthentications":"publickey","HostKeyAlgorithms":"ssh-ed25519","LogLevel":"ERROR"}
         argv=[executable,"-F",null,"-T","-p",str(n.port),"-i",n.identity]
         for k,v in opts.items():argv+=["-o",k+"="+v]
-        return argv+["-l",n.username,n.host,"qwen-pool-rpc"] # fixed literal; no input in remote command
+        return argv+["-l",n.username,host,"qwen-pool-rpc"] # fixed literal; no input in remote command
     def rpc(self,n,d):
         if n.local_rpc:return n.local_rpc(d)
         with n.lock:
@@ -826,13 +860,15 @@ class Coordinator:
     def validate_health(d):
         # Health is peer-controlled: reject malformed or overclaimed-shape metadata.
         if not isinstance(d,dict) or d.get("version")!=VERSION or d.get("state") not in {"online","busy","paused"}:raise PoolError("Worker protocol incompatible")
+        stamp=d.get("capability_epoch")
+        if not isinstance(stamp,str) or not re.fullmatch(r"[a-f0-9]{32}",stamp):raise PoolError("Invalid worker capability revision")
         alias=project_name(d.get("alias"))
         if not valid_alias(alias):raise PoolError("Reserved or oversized worker alias")
         projects=d.get("projects");modes=d.get("task_modes");efforts=d.get("efforts")
         if not isinstance(projects,list) or len(projects)>32 or not isinstance(modes,list) or not 1<=len(modes)<=3 or not all(isinstance(x,str) and x in {"interactive","bulk","critical"} for x in modes) or not isinstance(efforts,list) or len(efforts)>4 or not all(isinstance(x,str) and x in {"off","low","medium","high"} for x in efforts):raise PoolError("Invalid worker capability metadata")
         projects=list(dict.fromkeys(project_name(p) for p in projects))
         if type(d.get("accepting"))is not bool or type(d.get("tools"))is not bool or type(d.get("critical_quality_confirmed"))is not bool or type(d.get("allow_auto_reasoning"))is not bool or ("critical" in modes and not d["critical_quality_confirmed"]):raise PoolError("Invalid worker capability flags")
-        clean={"version":VERSION,"state":d["state"],"alias":alias,"projects":projects,"task_modes":list(dict.fromkeys(modes)),"efforts":list(dict.fromkeys(efforts)),"accepting":d["accepting"],"tools":d["tools"],"critical_quality_confirmed":d["critical_quality_confirmed"],"allow_auto_reasoning":d["allow_auto_reasoning"]}
+        clean={"version":VERSION,"capability_epoch":stamp,"state":d["state"],"alias":alias,"projects":projects,"task_modes":list(dict.fromkeys(modes)),"efforts":list(dict.fromkeys(efforts)),"accepting":d["accepting"],"tools":d["tools"],"critical_quality_confirmed":d["critical_quality_confirmed"],"allow_auto_reasoning":d["allow_auto_reasoning"]}
         for k,low,high in (("max_tokens",1,32768),("context",4096,262144),("max_seconds",10,1800),("memory_budget_mib",0,1048576)):
             x=d.get(k)
             if type(x)is not int or not low<=x<=high:raise PoolError("Invalid worker resource cap")
@@ -853,17 +889,20 @@ class Coordinator:
             with self.lock:n.ping_pending=False
     def prune_jobs_locked(self):
         now=time.monotonic()
+        for key,(node,expiry) in list(self.affinity.items()):
+            if now>=expiry:self.affinity.pop(key,None)
         terminal=[j for j in self.jobs.values() if j["state"] in TERMINAL]
         for j in terminal:
             if now-j.get("finished",j["created"])>600:self.jobs.pop(j["id"],None)
         remaining=sorted((j for j in self.jobs.values() if j["state"] in TERMINAL),key=lambda j:j.get("finished",j["created"]),reverse=True)
         for j in remaining[256:]:self.jobs.pop(j["id"],None)
     def set_policy(self,d):
-        reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"])
+        reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"]);interactive=d.get("interactive_admission_slots",self.config["interactive_admission_slots"])
         if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0–16 jobs")
         if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0–32 slots")
+        if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0–16")
         with self.lock:
-            self.config["reserved_critical_slots"]=reserve;self.config["critical_admission_slots"]=headroom;self.save();return {"ok":True,"reserved_critical_slots":reserve,"critical_admission_slots":headroom}
+            self.config["reserved_critical_slots"]=reserve;self.config["critical_admission_slots"]=headroom;self.config["interactive_admission_slots"]=interactive;self.save();return {"ok":True,"reserved_critical_slots":reserve,"critical_admission_slots":headroom,"interactive_admission_slots":interactive}
     def heartbeat_loop(self):
         while not self.stop.is_set():
             with self.lock:
@@ -880,7 +919,7 @@ class Coordinator:
             counts={k:sum(x["status"]==k for x in rows) for k in ("online","busy","offline","paused")}
             self.prune_jobs_locked()
             jobs=[{k:v for k,v in j.items() if k not in {"cancel","requirements"}} for j in self.jobs.values()]
-            return {"counts":{"total":len(rows),**counts},"workers":rows,"projects":[p.copy() for p in self.projects.values()],"jobs":jobs[-100:],"callers":[self.caller_public(c) for c in self.callers.values()],"policy":{"reserved_critical_slots":self.config["reserved_critical_slots"],"critical_admission_slots":self.config["critical_admission_slots"]}}
+            return {"counts":{"total":len(rows),**counts},"workers":rows,"projects":[p.copy() for p in self.projects.values()],"jobs":jobs[-100:],"callers":[self.caller_public(c) for c in self.callers.values()],"policy":{"reserved_critical_slots":self.config["reserved_critical_slots"],"critical_admission_slots":self.config["critical_admission_slots"],"interactive_admission_slots":self.config["interactive_admission_slots"]}}
     def auth_project(self,header,with_epoch=False):
         with self.lock:
             if isinstance(header,str) and header.startswith("Bearer "):
@@ -956,8 +995,17 @@ class Coordinator:
                 # Use the least capable *adequate* worker first, especially ones
                 # the owner reserved for bulk. Critical-only nodes are ineligible.
                 n=min(options,key=lambda x:("critical" in x.health.get("task_modes",[]),"interactive" in x.health.get("task_modes",[]),-self.estimate(x,r),x.completed,x.id))
+                key=r.get("affinity_key");entry=self.affinity.get(key)
+                if entry and entry[1]>time.monotonic():
+                    preferred=next((x for x in options if x.id==entry[0]),None)
+                    tier=lambda x:("critical" in x.health.get("task_modes",[]),"interactive" in x.health.get("task_modes",[]))
+                    if preferred and tier(preferred)==tier(n) and self.estimate(preferred,r)<=self.estimate(n,r)*1.15+0.5:n=preferred
             else:
                 n=min(options,key=lambda x:(self.estimate(x,r),x.completed,x.id))
+                key=r.get("affinity_key");entry=self.affinity.get(key)
+                if entry and entry[1]>time.monotonic():
+                    preferred=next((x for x in options if x.id==entry[0]),None)
+                    if preferred and self.estimate(preferred,r)<=self.estimate(n,r)*1.15+0.5:n=preferred
                 # Critical requests may briefly await a faster known finishing
                 # node if it is materially earlier than the best ready machine.
                 if lane=="critical":
@@ -1004,24 +1052,31 @@ class Coordinator:
             counts={k:sum(self.status(n)==k for n in rows) for k in ("online","busy","offline","paused")}
             jobs=[{k:v for k,v in j.items() if k not in {"cancel","requirements","caller_id"}} for j in self.jobs.values() if j.get("caller_id")==epoch.caller_id and j["project"]==project]
             return {"counts":{"total":len(rows),**counts},"models":self.models(project,epoch),"jobs":jobs[-100:],"lanes":self.callers[epoch.caller_id]["lanes"],"max_jobs":self.callers[epoch.caller_id]["max_jobs"]}
-    def run_job(self,project,request,on_events=None,wait_timeout=1950,grant_epoch=None):
-        request=validate_request(request);jid=str(uuid.uuid4())
+    def run_job(self,project,request,on_events=None,wait_timeout=1950,grant_epoch=None,on_admitted=None):
+        request=dict(validate_request(request));session=request.pop("pool_session_id",None);jid=str(uuid.uuid4())
         j={"id":jid,"project":project,"state":"queued","created":time.monotonic(),"cancel":False,"error":"","lane":lane_for(request["model"]),"requirements":self.requirements(request),"caller_id":grant_epoch.caller_id if isinstance(grant_epoch,CallerGrantStamp) else None}
         with self.lock:
             self.check_grant(project,grant_epoch,j["lane"])
             epoch=grant_epoch if isinstance(grant_epoch,CallerGrantStamp) else self.grant_epochs[project];gate=self.project_gates[project]
             caller=self.callers[epoch.caller_id] if isinstance(epoch,CallerGrantStamp) else {"id":INTERNAL_CALLER_ID,"name":INTERNAL_CALLER_NAME}
             principal={"id":caller["id"],"name":caller["name"],"project":project,"lane":j["lane"],"purpose":request.get("pool_purpose",{"bulk":"mechanical","interactive":"interactive","critical":"critical"}[j["lane"]])}
+            affinity_key=None
+            if session is not None and isinstance(epoch,CallerGrantStamp):
+                affinity_key=hashlib.sha256(self.affinity_salt+as_json([project,epoch.project_epoch,epoch.caller_id,epoch.caller_epoch,model_slug(request["model"]),session])).digest()
+            j["requirements"]["affinity_key"]=affinity_key
             self.prune_jobs_locked()
             active=[x for x in self.jobs.values() if x["state"] not in TERMINAL]
             if len(active)>=64:raise PoolError("Queue is full",429)
             if j["lane"]!="critical" and sum(x["lane"]!="critical" for x in active)>=64-self.config["critical_admission_slots"]:
                 raise PoolError("Non-critical admission full; critical headroom reserved",429)
+            if j["lane"]=="bulk" and sum(x["lane"]=="bulk" for x in active)>=64-self.config["critical_admission_slots"]-self.config["interactive_admission_slots"]:
+                raise PoolError("Bulk admission full; interactive and critical headroom reserved",429)
             if isinstance(epoch,CallerGrantStamp) and sum(x.get("caller_id")==epoch.caller_id for x in active)>=self.callers[epoch.caller_id]["max_jobs"]:
                 raise PoolError("Individual caller active/queued job limit reached",429)
             self.jobs[jid]=j
         n=None; accepted=False; uncertain=False; started=time.monotonic();cursor=0
         try:
+            if on_admitted:on_admitted()
             while n is None:
                 if j["cancel"]:raise PoolError("Cancelled",409)
                 if time.monotonic()-started>min(30,wait_timeout):raise PoolError("No eligible worker accepted the job",503)
@@ -1036,15 +1091,18 @@ class Coordinator:
                             if j["cancel"]:raise PoolError("Cancelled",409)
                             j["state"]="dispatching"
                         try:
-                            resp=self.rpc(n,{"op":"submit","id":jid,"project":project,"request":request,"principal":principal})
+                            resp=self.rpc(n,{"op":"submit","protocol_version":VERSION,"capability_epoch":n.health.get("capability_epoch"),"id":jid,"project":project,"request":request,"principal":principal})
                         except Exception:
                             # Submission may have arrived: never duplicate on another PC.
                             uncertain=True
                             raise PoolError("Worker disconnected during submission; no automatic retry",503)
-                        if resp.get("accepted") is not True:
+                        if isinstance(resp,dict) and set(resp)=={"accepted","reason"} and resp["accepted"] is False and isinstance(resp["reason"],str) and 0<len(resp["reason"])<=200:
                             with self.lock:n.reserved=None;n.last=0
                             n=None; j["state"]="queued";continue
-                        else: accepted=True;j["state"]=resp.get("state","approval")
+                        if not isinstance(resp,dict) or set(resp)!={"accepted","state","id"} or resp["accepted"] is not True or resp["id"]!=jid or not isinstance(resp["state"],str) or resp["state"] not in {"approval","running","cancelling"}|TERMINAL:
+                            uncertain=True
+                            raise PoolError("Malformed worker submission acknowledgement; no automatic retry",502)
+                        accepted=True;j["state"]=resp["state"]
             while True:
                 if j["cancel"] or time.monotonic()-started>wait_timeout:
                     try:self.rpc(n,{"op":"cancel","id":jid})
@@ -1069,7 +1127,12 @@ class Coordinator:
                             on_events([event])
                 if p.get("more"):continue
                 if j["state"]=="done":
-                    with self.lock:n.completed+=1
+                    with self.lock:
+                        self.check_grant(project,epoch,j["lane"])
+                        n.completed+=1
+                        if affinity_key is not None and not j["cancel"]:
+                            self.affinity[affinity_key]=(n.id,time.monotonic()+180);self.affinity.move_to_end(affinity_key)
+                            while len(self.affinity)>1024:self.affinity.popitem(last=False)
                     return p.get("result"),jid
                 if j["state"] in TERMINAL or j["state"]=="unknown":raise PoolError(p.get("error") or "Worker did not complete the task",409)
                 time.sleep(.20)
@@ -1117,6 +1180,15 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     server_version="QwenPool/"+VERSION
     def log_message(self,*_): pass # no request content, keys or prompt logs
+    def end_headers(self):
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Frame-Options","DENY")
+        super().end_headers()
+    def headers_valid(self):
+        names=("Host","Origin","Authorization","X-UI-Token","X-Worker-Secret","Content-Type","Content-Length","Transfer-Encoding")
+        return all(len(self.headers.get_all(n,[]))<=1 for n in names)
     def allowed_host(self):
         p=self.server.server_port
         return self.headers.get("Host","").lower() in {"127.0.0.1:"+str(p),"localhost:"+str(p)}
@@ -1135,9 +1207,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(as_json(obj),"application/json; charset=utf-8",status)
     def send_bytes(self,raw,kind,status=200):
         self.send_response(status)
-        self.send_header("Content-Type",kind);self.send_header("Content-Length",str(len(raw)));self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff");self.send_header("Referrer-Policy","no-referrer");self.send_header("X-Frame-Options","DENY");self.send_header("Connection","close")
+        self.send_header("Content-Type",kind);self.send_header("Content-Length",str(len(raw)));self.send_header("Connection","close")
         if kind.startswith("text/html"):
-            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            hashes=" ".join("'sha256-"+base64.b64encode(hashlib.sha256(code).digest()).decode()+"'" for code in re.findall(br"<script>(.*?)</script>",raw,re.S))
+            self.send_header("Content-Security-Policy","default-src 'none'; script-src "+(hashes or "'none'")+"; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers();self.wfile.write(raw);self.close_connection=True
     def ui_auth(self):
         tok=self.headers.get("X-UI-Token","")
@@ -1151,7 +1224,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         app=self.server.app; mode=self.server.mode; path=urllib.parse.urlsplit(self.path).path
         try:
-            if not self.allowed_host():raise PoolError("Invalid loopback host",403)
+            if not self.headers_valid() or not self.allowed_host() or not self.origin_ok():raise PoolError("Invalid loopback host, origin or duplicate headers",403)
             if path=="/":
                 name={"worker":"worker.html","admin":"admin.html","gateway":"caller.html"}[mode]
                 raw=(Path(__file__).resolve().parent/name).read_text(encoding="utf-8")
@@ -1162,6 +1235,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path=="/v1/models":
                     aliases=app.models(project,epoch);data=[{"id":"qwenpool/"+a,"object":"model","created":0,"owned_by":"qwenpool"} for a in sorted(aliases)]
                     self.respond({"object":"list","data":data});return
+                if path=="/api/opencode-config":
+                    from onboarding import config_for_models
+                    self.respond(config_for_models(app.models(project,epoch),self.server.server_port));return
                 if path=="/api/caller-state":
                     self.respond(app.caller_state(project,epoch));return
             elif path=="/api/state":
@@ -1175,8 +1251,8 @@ class Handler(BaseHTTPRequestHandler):
         app=self.server.app;mode=self.server.mode;path=urllib.parse.urlsplit(self.path).path
         streaming=False
         try:
-            if not self.allowed_host() or not self.origin_ok():raise PoolError("Invalid loopback host or origin",403)
-            if not self.headers.get("Content-Type","").lower().startswith("application/json"):raise PoolError("JSON content type required",415)
+            if not self.headers_valid() or not self.allowed_host() or not self.origin_ok():raise PoolError("Invalid loopback host, origin or duplicate headers",403)
+            if not re.fullmatch(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',self.headers.get("Content-Type",""),re.I):raise PoolError("JSON content type required",415)
             if mode=="gateway":
                 project,epoch=self.gateway_auth(with_epoch=True);d=self.read_body()
                 if path=="/api/cancel":
@@ -1196,7 +1272,10 @@ class Handler(BaseHTTPRequestHandler):
                         with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
                         self.connection.settimeout(5);self.respond(result)
                     return
-                self.connection.settimeout(5);streaming=True;self.send_response(200);self.send_header("Content-Type","text/event-stream; charset=utf-8");self.send_header("Cache-Control","no-cache, no-store");self.send_header("X-Accel-Buffering","no");self.send_header("Connection","close");self.end_headers();self.close_connection=True
+                def admitted():
+                    nonlocal streaming
+                    self.connection.settimeout(5);streaming=True;self.send_response(200);self.send_header("Content-Type","text/event-stream; charset=utf-8");self.send_header("X-Accel-Buffering","no");self.send_header("Connection","close");self.end_headers();self.close_connection=True
+                    send_events([])
                 last=[0.0]
                 def send_events(events):
                     if events:
@@ -1204,8 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush();last[0]=time.monotonic()
                     elif time.monotonic()-last[0]>2:
                         self.wfile.write(b": waiting\n\n");self.wfile.flush();last[0]=time.monotonic()
-                send_events([])
-                app.run_job(project,d,on_events=send_events,grant_epoch=epoch)
+                app.run_job(project,d,on_events=send_events,grant_epoch=epoch,on_admitted=admitted)
                 with app.project_gates[project]:
                     with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
                     self.wfile.write(b"data: [DONE]\n\n");self.wfile.flush()

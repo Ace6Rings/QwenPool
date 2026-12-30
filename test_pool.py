@@ -8,6 +8,7 @@ KEY="ssh-ed25519 "+base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"+bytes(32)
 def request(model="qwenpool/auto",stream=False,**kw):
     return {"model":model,"stream":stream,"messages":[{"role":"user","content":"synthetic test code"}],**kw}
 def test_rpc(w,d):
+    if d.get("op")=="submit":d=dict(d,protocol_version=pool.VERSION,capability_epoch=w.capability_epoch)
     if d.get("op")=="submit" and "principal" not in d:
         lane=pool.lane_for(d["request"]["model"])
         d=dict(d,principal={"id":pool.INTERNAL_CALLER_ID,"name":pool.INTERNAL_CALLER_NAME,"project":d["project"],"lane":lane,"purpose":"mechanical" if lane=="bulk" else lane})
@@ -152,7 +153,7 @@ class Suite(unittest.TestCase):
         with self.assertRaises(pool.PoolError):c.add_remote(dict(d,host="8.8.8.8"))
         with self.assertRaises(pool.PoolError):c.add_remote(dict(d,verified_fingerprint="SHA256:wrong"))
         id=c.add_remote(d)["id"];args=c.ssh_argv(c.nodes[id])
-        self.assertEqual(args[-1],"qwen-pool-rpc");self.assertIn("StrictHostKeyChecking=yes",args);self.assertIn("ClearAllForwardings=yes",args);self.assertIn("BatchMode=yes",args);self.assertIn("IdentityAgent=none",args);self.assertEqual(c.nodes[id].known_hosts.read_text(),"[127.0.0.1]:2222 "+KEY+"\n")
+        self.assertEqual(args[-1],"qwen-pool-rpc");self.assertIn("Ciphers="+pool.SSH_AEAD_CIPHERS,args);self.assertIn("StrictHostKeyChecking=yes",args);self.assertIn("ClearAllForwardings=yes",args);self.assertIn("BatchMode=yes",args);self.assertIn("IdentityAgent=none",args);self.assertEqual(c.nodes[id].known_hosts.read_text(),"[127.0.0.1]:2222 "+KEY+"\n")
     def test_heartbeat_offline(self):
         w=self.worker("one");self.online(w);c,p=self.coordinator([("A",w)]);n=next(iter(c.nodes.values()));self.assertEqual(c.status(n),"online")
         n.last=time.monotonic()-pool.STALE-1;self.assertEqual(c.status(n),"offline")

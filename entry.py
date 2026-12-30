@@ -18,6 +18,15 @@ def main(argv=None):
     if args[0]=="demo-model":
         import demo_model
         return demo_model.main(args[1:])
+    if args[0]=="launch-harness":
+        import onboarding
+        return onboarding.main(args[1:])
+    if args[0]=="generate-key":
+        import dedicated_key
+        return dedicated_key.main(args[1:])
+    if args[0]=="enroll":
+        import enrollment
+        return enrollment.main(args[1:])
     if args[0]=="--version":
         print("Qwen Pool "+pool.VERSION);return 0
     return pool.main(args)

@@ -106,7 +106,7 @@ class Security013(unittest.TestCase):
         h=server(w,"worker");f.servers.append(h)
         cid=str(uuid.uuid4());jid=str(uuid.uuid4());principal={"id":cid,"name":"Approved human fixture","project":"fixture","lane":"interactive","purpose":"code"}
         req=request(max_tokens=16,pool_purpose="code");req["messages"][0]["content"]="PRIVATE_FIXTURE_DO_NOT_PERSIST"
-        payload={"op":"submit","id":jid,"project":"fixture","request":req,"principal":principal}
+        payload={"op":"submit","protocol_version":pool.VERSION,"capability_epoch":w.capability_epoch,"id":jid,"project":"fixture","request":req,"principal":principal}
         with self.assertRaises(pool.PoolError):w.rpc({k:v for k,v in payload.items() if k!="principal"})
         self.assertTrue(w.rpc(payload)["accepted"])
         self.assertEqual(w.rpc({"op":"poll","id":jid})["state"],"approval")
@@ -139,7 +139,7 @@ class Security013(unittest.TestCase):
         w=pool.Worker(f.root/"active-host",0,backend=backend);cfg=worker_config("host-model",50);w.update(cfg);w.resume({"session":False})
         cid=str(uuid.uuid4());jid=str(uuid.uuid4());p={"id":cid,"name":"Active caller","project":"fixture","lane":"interactive","purpose":"code"}
         req=request(max_tokens=16,stream=True,pool_purpose="code")
-        w.rpc({"op":"submit","id":jid,"project":"fixture","request":req,"principal":p})
+        w.rpc({"op":"submit","protocol_version":pool.VERSION,"capability_epoch":w.capability_epoch,"id":jid,"project":"fixture","request":req,"principal":p})
         w.approve({"id":jid,"allow":True,"remember":True});self.assertTrue(started.wait(2))
         self.assertEqual(w.state()["active_preview"]["principal"],p)
         old=w.settings_revision
@@ -188,7 +188,7 @@ class Security013(unittest.TestCase):
             prefix=(root/rel).read_text()[:500]
             self.assertIn("SPDX-License-Identifier: AGPL-3.0-only",prefix,name)
             self.assertIn("Author/Maintainer: Ace6Rings (AI-assisted development)",prefix,name)
-        self.assertEqual(pool.VERSION,"0.1.3")
+        self.assertEqual(pool.VERSION,"0.1.4")
     def test_caller_signout_reset_and_pending_checkbox_revision_static(self):
         root=Path(pool.__file__).resolve().parent
         caller=(root/"caller.html").read_text();worker=(root/"worker.html").read_text()

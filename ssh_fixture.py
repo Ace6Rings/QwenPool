@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
 """Real loopback-only, throwaway sshd integration test (no machine settings)."""
-import getpass, http.client,json,os,shutil,socket,subprocess,sys,tempfile,threading,time,uuid
+import getpass, http.client,json,os,re,shutil,socket,subprocess,sys,tempfile,threading,time,uuid
 from pathlib import Path
 import pool
 from test_pool import worker_config,request,server,wait,fixture_remember
@@ -55,6 +55,17 @@ LogLevel VERBOSE
                 except pool.PoolError as e:
                     print("SKIP: actual SSH authentication unavailable in this isolated environment:",e,log.read_text(errors="replace")[-1000:]);return 77
                 assert status["state"]=="online",status
+                # Debug output belongs to this disposable loopback SSH
+                # client only. Extract and report cipher names, not logs or keys.
+                debug_argv=[("LogLevel=DEBUG1" if value=="LogLevel=ERROR" else value) for value in c.ssh_argv(n)]
+                debug=subprocess.run(debug_argv,input=pool.as_json({"op":"status"}),capture_output=True,timeout=8)
+                assert debug.returncode==0 and json.loads(debug.stdout)["state"]=="online"
+                negotiated={}
+                for direction,cipher in re.findall(r"kex: (server->client|client->server) cipher: ([^\s]+)",debug.stderr.decode("utf-8","replace")):
+                    negotiated[direction]=cipher
+                assert set(negotiated)=={"server->client","client->server"}, "Both negotiated directions must be observable"
+                assert set(negotiated.values())<=set(pool.SSH_AEAD_CIPHERS.split(",")), "Only allowlisted AEAD ciphers permitted"
+                print("PASS: negotiated AEAD server->client",negotiated["server->client"],"client->server",negotiated["client->server"])
                 c.ping(n)
                 result,jid=c.run_job("fixture",request(),wait_timeout=30)
                 assert result["choices"][0]["message"]["content"]=="SSH FIXTURE OK"
