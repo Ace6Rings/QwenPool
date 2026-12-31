@@ -2,6 +2,7 @@
 # Author/Maintainer: Ace6Rings (AI-assisted development)
 import base64, concurrent.futures, http.client, json, os, secrets, subprocess, sys, tempfile, threading,time,unittest,uuid
 from pathlib import Path
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import pool
 KEY="ssh-ed25519 "+base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"+bytes(32)).decode()
@@ -120,6 +121,41 @@ class Suite(unittest.TestCase):
         fast=self.worker("fast",100,backend,efforts=())
         self.online(slow);self.online(fast);c,_=self.coordinator([("A",slow),("B",fast)])
         c.run_job("fixture",request(reasoning_effort="high"));self.assertEqual(got,[("reason","high")])
+    def test_body_capacity_reserves_queued_input_and_releases_after_job(self):
+        entered=threading.Event();release=threading.Event()
+        def backend(*_):
+            entered.set();release.wait(5);return {"choices":[]}
+        w=self.worker("bounded",backend=backend);c,p=self.coordinator([("A",w)]);self.online(w)
+        g=server(c,"gateway");self.servers.append(g)
+        token=p["token"];req=request(messages=[{"role":"user","content":"x"*1024}])
+        size=len(pool.as_json(req));path="/v1/chat/completions"
+        with patch.object(pool,"MAX_INFLIGHT_REQUEST_BYTES",size),concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future=executor.submit(call_http,g.server_port,"POST",path,req,token)
+            try:
+                self.assertTrue(entered.wait(4))
+                self.assertEqual(g.request_bytes,size)
+                self.assertEqual(call_http(g.server_port,"POST",path,req,token)[0],429)
+                # A failed reservation does not consume capacity; a small
+                # authorized control request has byte headroom even here.
+                self.assertEqual(call_http(g.server_port,"POST","/api/cancel",{"id":str(uuid.uuid4())},token)[0],404)
+                wait(lambda:g.request_bytes==size)
+            finally:release.set()
+            self.assertEqual(future.result(5)[0],200)
+            wait(lambda:g.request_bytes==0)
+            self.assertEqual(call_http(g.server_port,"POST",path,{"model":"invalid"},token)[0],400)
+            wait(lambda:g.request_bytes==0)
+            self.assertEqual(call_http(g.server_port,"POST",path,req)[0],401)
+            self.assertEqual(g.request_bytes,0)
+            # An authenticated client disconnecting during a body read must
+            # release its reservation without a completed job.
+            import socket
+            with socket.create_connection(("127.0.0.1",g.server_port),timeout=2) as sock:
+                head=(f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{g.server_port}\r\n"
+                      f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {size}\r\n\r\n").encode()
+                sock.sendall(head+b'{')
+                wait(lambda:g.request_bytes==size)
+            wait(lambda:g.request_bytes==0)
     def test_http_auth_and_real_model_transport(self):
         mock=self.mock();w=self.worker("coder",backend=pool.Worker.infer,endpoint="http://127.0.0.1:"+str(mock.server_port)+"/v1");self.online(w)
         c,p=self.coordinator([("A",w)]);gw=server(c,"gateway");ad=server(c,"admin");self.servers.extend([gw,ad])
@@ -132,9 +168,14 @@ class Suite(unittest.TestCase):
         self.assertEqual(call_http(port,"POST","/v1/chat/completions",request(),token,origin="http://evil.example")[0],403)
         st,b,_=call_http(port,"GET","/v1/models",token=token);self.assertIn("qwenpool/coder",[x["id"] for x in json.loads(b)["data"]])
         tools=[{"type":"function","function":{"name":"fixture","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}]
-        st,b,_=call_http(port,"POST","/v1/chat/completions",request("qwenpool/coder",tools=tools,reasoning_effort="off"),token)
+        count_before=len(mock.got)
+        oversized=request("qwenpool/coder",messages=[{"role":"user","content":"x"*1500}],pool_input_budget=128)
+        self.assertEqual(call_http(port,"POST","/v1/chat/completions",oversized,token)[0],413)
+        self.assertEqual(len(mock.got),count_before)
+        st,b,_=call_http(port,"POST","/v1/chat/completions",request("qwenpool/coder",tools=tools,reasoning_effort="off",pool_input_budget=512),token)
         self.assertEqual(st,200);r=json.loads(b);self.assertEqual(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],'{"x":1}')
         self.assertEqual(mock.got[-1]["tools"],tools);self.assertEqual(mock.got[-1]["reasoning_effort"],"none")
+        self.assertNotIn("pool_input_budget",mock.got[-1])
         c.ping(next(iter(c.nodes.values())))
         st,b,ct=call_http(port,"POST","/v1/chat/completions",request(stream=True,tools=tools,reasoning_effort="low"),token)
         self.assertEqual(st,200);self.assertIn("text/event-stream",ct);events=[json.loads(x[6:]) for x in b.decode().splitlines() if x.startswith("data: {")]

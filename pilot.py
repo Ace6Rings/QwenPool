@@ -173,7 +173,9 @@ def main():
     parser.add_argument('mode',choices=['check','demo','worker','coordinator','fixture','fixture-host','probe'])
     parser.add_argument('--jobs',type=int,choices=range(2,101),default=4,metavar='2..100')
     parser.add_argument('--no-browser',action='store_true')
+    parser.add_argument('--strict-metadata',action='store_true',help='Require exact dedicated model and per-slot context metadata (worker only)')
     args = parser.parse_args()
+    if args.strict_metadata and args.mode!='worker':parser.error('--strict-metadata requires worker mode')
     integrity()
     print('QwenPool',pool.VERSION)
     if args.mode=='probe':
@@ -194,7 +196,7 @@ def main():
         return demo_model.main([])
     if args.mode=='worker':
         print('Requires a dedicated, keyed, loopback llama.cpp server with /slots.')
-        os.environ['QWENPOOL_RELEASE_MODE']='llama-slots'
+        os.environ['QWENPOOL_RELEASE_MODE']='llama-slots-strict' if args.strict_metadata else 'llama-slots'
     elif args.mode=='fixture-host':
         os.environ['QWENPOOL_RELEASE_MODE']='synthetic'
     role='worker' if args.mode=='fixture-host' else args.mode
