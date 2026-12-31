@@ -26,13 +26,14 @@ class UiPackagingTests(unittest.TestCase):
         harness=r'''
 const vm=require("node:vm"),assert=require("node:assert/strict");
 class E {
- constructor(){this._value='';this.options=[];this.children=[];this.textContent='';this.hidden=false;this.max=32768}
+ addEventListener(){} setAttribute(){}
+ constructor(){this.classList={toggle:()=>{}};this._value='';this.options=[];this.children=[];this.textContent='';this.hidden=false;this.max=32768}
  get value(){return this._value||this.options[0]?.value||''} set value(x){this._value=String(x)}
  replaceChildren(){this.options=[];this.children=[];this._value=''}
  append(...x){this.children.push(...x);this.options.push(...x)}
 }
 const elements=new Map();const get=x=>{if(!elements.has(x))elements.set(x,new E);return elements.get(x)};
-const ctx=vm.createContext({assert,document:{getElementById:get,createElement:()=>new E,addEventListener:()=>{},hidden:false},crypto:{getRandomValues:a=>a},window:{location:{origin:"http://127.0.0.1:8765"}},setInterval:()=>{},Map,console});
+const ctx=vm.createContext({assert,matchMedia:()=>({matches:false,addEventListener:()=>{}}),document:{querySelector:get,getElementById:get,createElement:()=>new E,addEventListener:()=>{},hidden:false},crypto:{getRandomValues:a=>a},window:{addEventListener:()=>{},location:{origin:"http://127.0.0.1:8765"}},setInterval:()=>{},Map,console});
 vm.runInContext(process.argv[1],ctx);vm.runInContext(process.argv[2],ctx);
 '''
         checks=r"""

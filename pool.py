@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Any
 import stat
 
-VERSION="0.1.5"
+VERSION="0.1.6-rc1"
 SSH_AEAD_CIPHERS="chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"
 MAX_REQUEST=6*1024*1024
 MAX_RESULT=12*1024*1024
 MAX_EVENTS=16384
+MAX_SSE_EVENT=1024*1024
+DISPATCH_WRITE_SECONDS=5.0
 MAX_RETAINED_RESULTS=48*1024*1024
 RESULT_GRACE_SECONDS=30
 HEARTBEAT=3.0
@@ -29,6 +31,9 @@ ALLOWED_FIELDS={"model","messages","stream","stream_options","tools","tool_choic
 class PoolError(Exception):
     def __init__(self,msg,status=400):
         super().__init__(msg); self.status=status
+
+class Undispatched(PoolError):
+    """Final authorization fence rejected a request before any write."""
 
 class DefinitiveBackendFailure(PoolError):
     """Backend finished a response; only this job failed, no transport uncertainty."""
@@ -169,9 +174,30 @@ def read_private(path):
     p=Path(path);private_dir(p.parent,create=False);verify_private(p,"file")
     return p.read_bytes()
 
+def windows_publish(tmp,path,overwrite=True):
+    """Publish an already flushed file on the same fixed NTFS volume."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    k=c.WinDLL("kernel32",use_last_error=True)
+    path=Path(path).absolute();tmp=Path(tmp).absolute()
+    if path.parent!=tmp.parent or not re.fullmatch(r"[A-Za-z]:",path.drive):
+        raise StateSecurityError("State publication requires one local directory")
+    drive=path.anchor
+    k.GetDriveTypeW.argtypes=[w.LPCWSTR]
+    volume=k.GetVolumeInformationW
+    volume.argtypes=[w.LPCWSTR,w.LPWSTR,w.DWORD,w.LPDWORD,w.LPDWORD,w.LPDWORD,w.LPWSTR,w.DWORD]
+    fs=c.create_unicode_buffer(32)
+    if k.GetDriveTypeW(drive)!=3 or not volume(drive,None,0,None,None,None,fs,len(fs)) or fs.value!="NTFS":
+        raise StateSecurityError("Windows pilot state requires a fixed NTFS disk")
+    move=k.MoveFileExW
+    move.argtypes=[w.LPCWSTR,w.LPCWSTR,w.DWORD];move.restype=w.BOOL
+    # MOVEFILE_WRITE_THROUGH; never enable COPY_ALLOWED. Execution claims
+    # additionally omit REPLACE_EXISTING, preserving another process's claim.
+    if not move(str(tmp),str(path),8 | int(overwrite)):raise c.WinError(c.get_last_error())
+
 def replace_retry(tmp,path,replace=None,sleep=None):
     """Bound Windows sharing-violation retries; never delete original first."""
-    replace=replace or os.replace;sleep=sleep or time.sleep
+    replace=replace or (windows_publish if os.name=="nt" else os.replace);sleep=sleep or time.sleep
     for attempt in range(5):
         try:replace(tmp,path);return
         except OSError as e:
@@ -405,17 +431,167 @@ def bounded_ssh(argv,raw,timeout=10,max_stdout=MAX_RESULT+MAX_REQUEST,max_stderr
         if p.poll() is None:
             p.kill();p.wait(timeout=3)
 
+def directory_identity(path):
+    try:st=Path(path).lstat()
+    except OSError:raise PoolError("State directory unavailable; refuse authority",503) from None
+    if not stat.S_ISDIR(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400 or not st.st_ino:raise PoolError("State directory identity unqualified",503)
+    return st.st_dev,st.st_ino
+
+class WorkerStateOwner:
+    """Native worker lifetime ownership; OS releases the lock on process exit."""
+    def __init__(self,root):
+        self.fd=None;self.root=Path(root);self.path=self.root/"worker.state.lock"
+        private_dir(self.root);self.root_id=directory_identity(self.root)
+        if pending_metadata(self.path):verify_private(self.path,"file")
+        fd=os.open(self.path,os.O_RDWR|os.O_CREAT|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_BINARY",0),0o600)
+        try:
+            verify_private(self.path,"file")
+            st=os.fstat(fd);self.file_id=(st.st_dev,st.st_ino)
+            current=self.path.lstat()
+            if not st.st_ino or (current.st_dev,current.st_ino)!=self.file_id:raise PoolError("Worker state lock identity changed",503)
+            if os.name=="nt":
+                import msvcrt
+                if not st.st_size:os.write(fd,b"0")
+                os.lseek(fd,0,os.SEEK_SET);msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            elif os.name=="posix":
+                import fcntl
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            else:raise OSError("State owner locking unavailable")
+            self.fd=fd;self.verify()
+        except (OSError,PoolError):
+            self.fd=None;os.close(fd);raise PoolError("Worker state is already owned or its identity cannot be established",503) from None
+    def verify(self):
+        if self.fd is None or directory_identity(self.root)!=self.root_id:raise PoolError("Worker state owner or directory identity changed",503)
+        try:current=self.path.lstat();st=os.fstat(self.fd)
+        except OSError:raise PoolError("Worker state lock unavailable",503) from None
+        if not stat.S_ISREG(current.st_mode) or getattr(current,"st_file_attributes",0)&0x400 or (current.st_dev,current.st_ino)!=self.file_id or (st.st_dev,st.st_ino)!=self.file_id:raise PoolError("Worker state lock replaced; refuse authority",503)
+    def close(self):
+        if self.fd is not None:
+            fd=self.fd;self.fd=None;os.close(fd)
+    def __del__(self):
+        try:self.close()
+        except Exception:pass
+
+def pending_metadata(path):
+    # Missing leaf only means absent under an existing, verified directory.
+    directory_identity(Path(path).parent)
+    try:st=Path(path).lstat()
+    except FileNotFoundError:return False
+    except OSError:raise PoolError("Pending metadata lookup unavailable; refuse authority",503) from None
+    if not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400:raise PoolError("Pending metadata path is not a regular private file",503)
+    return True
+
+def sync_parent_directory(path):
+    # Windows publications already use a write-through rename. Verify visibility
+    # and flush the published file. A lost unlink may resurrect a restrictive
+    # recovery marker, which deliberately blocks or replays on next startup.
+    if os.name=="nt":
+        private_dir(path.parent,create=False)
+        if pending_metadata(path):
+            verify_private(path,"file")
+            with path.open("r+b") as f:os.fsync(f.fileno())
+        return
+    if os.name!="posix" or not hasattr(os,"O_DIRECTORY"):raise OSError("Native dispatch directory durability is unqualified on this platform")
+    parent=Path(path).parent.absolute()
+    # A new nested state directory also needs its containing directory entry
+    # persisted, not merely the marker's immediate parent entry.
+    for directory in (parent,*parent.parents):
+        fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|getattr(os,"O_NOFOLLOW",0))
+        try:os.fsync(fd)
+        finally:os.close(fd)
+
+def claim_execution_marker(path,doc):
+    # O_EXCL is the inter-process dispatch claim; never replace an earlier
+    # possible execution marker, even from another worker on the same state.
+    private_dir(path.parent,create=False);raw=as_json(doc)
+    tmp=path.with_name(path.name+"."+secrets.token_hex(12)+".tmp") if os.name=="nt" else path
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_BINARY",0),0o600)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            verify_private(tmp,"file");f.write(raw);f.flush();os.fsync(f.fileno())
+        if os.name=="nt":windows_publish(tmp,path,overwrite=False)
+    finally:
+        if tmp!=path:tmp.unlink(missing_ok=True)
+    sync_parent_directory(path)
+    if read_private(path)!=raw:raise StateSecurityError("Execution marker verification failed")
+
+def clear_owned_unsent_marker(path,doc):
+    # Only the same dispatch gate, before any possible write, may remove its
+    # own exact nonce-bearing claim. A failed barrier never asserts release.
+    if not pending_metadata(path) or from_json(read_private(path))!=doc:raise PoolError("Unsent execution marker identity uncertain",503)
+    path.unlink();sync_parent_directory(path)
+
+def backend_idle(mode,config,deadline):
+    """Probe a host-selected, dedicated loopback backend, never a request URL.
+
+    A trusted llama.cpp server must expose the full /slots inventory. This is
+    a server-level idle observation, not hardware telemetry or remote attestation.
+    """
+    host,port=local_url(config["endpoint"])
+    headers={"Accept":"application/json","Connection":"close"}
+    if mode=="synthetic":
+        if config["model"]!="synthetic-demo" or config["local_api_key"]:
+            raise Undispatched("Synthetic mode requires synthetic-demo with no local key",409)
+        target="/qwenpool/demo-idle";nonce=secrets.token_hex(24);headers["X-Demo-Nonce"]=nonce
+    elif mode=="llama-slots":
+        if not config["local_api_key"].strip():
+            raise Undispatched("Dedicated llama.cpp mode requires a local server API key",409)
+        target="/slots";headers["Authorization"]="Bearer "+config["local_api_key"]
+    else:raise Undispatched("Unknown host release mode",409)
+    end=min(deadline,time.monotonic()+2.0)
+    if time.monotonic()>=end:raise PoolError("Idle check deadline elapsed",504)
+    conn=http.client.HTTPConnection(host,port,timeout=max(.001,end-time.monotonic()))
+    guard=None;abort=None
+    try:
+        conn.connect();abort=conn.sock.dup()
+        def interrupt():
+            try:abort.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+        guard=threading.Timer(max(.001,end-time.monotonic()),interrupt);guard.daemon=True;guard.start()
+        conn.request("GET",target,headers=headers)
+        with conn.getresponse() as res:
+            if res.status!=200 or res.getheader("Content-Type","").split(";")[0].strip().lower()!="application/json":
+                raise PoolError("Dedicated backend does not support idle verification",503)
+            raw=res.read(262145)
+            if len(raw)>262144 or res.length not in (None,0) or time.monotonic()>=end:
+                raise PoolError("Incomplete or oversized idle response",503)
+            def unique(pairs):
+                obj=dict(pairs)
+                if len(obj)!=len(pairs):raise ValueError("Ambiguous slot metadata")
+                return obj
+            data=json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=lambda _:None)
+    finally:
+        if guard:guard.cancel();guard.join(timeout=1)
+        conn.close()
+        if abort:abort.close()
+    if mode=="synthetic":
+        if data!={"fixture":"qwenpool-stateless-v1","nonce":nonce}:raise PoolError("Wrong demo fixture",503)
+        return ("synthetic",)
+    if not isinstance(data,list) or not 1<=len(data)<=64:raise PoolError("Missing dedicated server slots",503)
+    ids=set()
+    for slot in data:
+        if not isinstance(slot,dict) or type(slot.get("id")) is not int or slot["id"]<0 or slot["id"] in ids or slot.get("is_processing") is not False:
+            raise PoolError("Dedicated server busy or slot metadata unavailable",503)
+        ids.add(slot["id"])
+    return tuple(sorted(ids))
+
 def sanitize_events(events):
     if not isinstance(events,list) or len(events)>128:raise PoolError("Unexpected worker stream",502)
-    clean=[];total=0
+    clean=[];total=0;normalized_total=0
     for ev in events:
         if not isinstance(ev,str) or "\n" in ev or "\r" in ev:raise PoolError("Invalid worker SSE framing",502)
-        raw=ev.encode("utf-8");total+=len(raw)
-        if len(raw)>1024*1024 or total>MAX_RESULT:raise PoolError("Worker SSE exceeds size limit",502)
+        try:raw=ev.encode("utf-8")
+        except UnicodeError:raise PoolError("Invalid worker SSE encoding",502) from None
+        total+=len(raw)
+        if len(raw)>MAX_SSE_EVENT or total>MAX_RESULT:raise PoolError("Worker SSE exceeds size limit",502)
         obj=from_json(raw)
         if not isinstance(obj,dict) or not isinstance(obj.get("choices"),list) or "error" in obj or any(not isinstance(c,dict) or ("delta" in c and not isinstance(c["delta"],dict)) for c in obj["choices"]):
             raise PoolError("Invalid worker SSE chunk",502)
-        clean.append(as_json(obj).decode("utf-8"))
+        try:normalized=as_json(obj)
+        except (ValueError,TypeError,UnicodeError,RecursionError):raise PoolError("Invalid normalized worker SSE chunk",502) from None
+        normalized_total+=len(normalized)
+        if len(normalized)>MAX_SSE_EVENT or normalized_total>MAX_RESULT:raise PoolError("Normalized worker SSE exceeds size limit",502)
+        clean.append(normalized.decode("utf-8"))
     return clean
 
 @dataclass
@@ -442,15 +618,36 @@ class WJob:
     started_wall:float|None=None
     ended_wall:float|None=None
     suppressed:bool=False
+    execution_state:str="UNSENT"
+    dispatch_epoch:str=""
+    dispatch_callback:Any=None
+    execution_claim:dict|None=None
 
 class Worker:
     def __init__(self,root:Path,port:int,backend=None):
-        self.root=root; self.port=port; self.lock=threading.RLock(); self.ui=secrets.token_urlsafe(32); self.session_until=0; self.paused=True; self.jobs={}; self.active=None; self.backend=backend or self.infer; self.observed_tps=None;self.observed_ttft=None;self.observed_decode_tps=None;self.observed_prompt_tokens=None
-        self.config_path=root/"worker.json"; self.config={"secret":secrets.token_urlsafe(32),"endpoint":"http://127.0.0.1:8096/v1","model":"","alias":"local-model","local_api_key":"","projects":[],"max_tokens":8192,"context":65536,"max_seconds":600,"estimated_tps":30,"declared_ttft":1.0,"memory_budget_mib":0,"task_modes":["interactive","bulk"],"critical_quality_confirmed":False,"allow_auto_reasoning":True,"approved_callers":[],"denied_callers":[],"audit_count":200,"audit_days":7,"tools":False,"efforts":[],"consent":False}
+        self.release_mode=os.environ.get("QWENPOOL_RELEASE_MODE","disabled") if backend is None else "disabled"
+        if self.release_mode not in {"disabled","synthetic","llama-slots"}:raise PoolError("Unknown worker release mode")
+        root=Path(root);private_dir(root);self.state_identity=directory_identity(root)
+        self._state_owner=WorkerStateOwner(root) if backend is None else None # injected backend fixtures only
+        self.root=root; self.port=port; self.lock=threading.RLock();self.dispatch_lock=threading.Lock();self.poll_egress_lock=threading.Lock(); self.ui=secrets.token_urlsafe(32); self.session_until=0; self.paused=True; self.jobs={}; self.active=None; self.backend=backend or self.infer;self.native_backend=backend is None; self.observed_tps=None;self.observed_ttft=None;self.observed_decode_tps=None;self.observed_prompt_tokens=None
+        self.config_path=root/"worker.json";self.restriction_path=root/"worker-restrictions.pending.json";self.execution_path=root/"worker-execution.pending.json";self.execution_quarantine=False; self.config={"secret":secrets.token_urlsafe(32),"endpoint":"http://127.0.0.1:8096/v1","model":"","alias":"local-model","local_api_key":"","projects":[],"max_tokens":8192,"context":65536,"max_seconds":600,"estimated_tps":30,"declared_ttft":1.0,"memory_budget_mib":0,"task_modes":["interactive","bulk"],"critical_quality_confirmed":False,"allow_auto_reasoning":True,"approved_callers":[],"denied_callers":[],"denylist_overflow":False,"audit_count":200,"audit_days":7,"tools":False,"efforts":[],"consent":False}
+        defaults=copy.deepcopy(self.config)
         if self.config_path.exists():
-            self.config.update(from_json(read_private(self.config_path)))
-        else: atomic_json(self.config_path,self.config)
-        self.settings_revision=0;self.last_error="";self.config_error="";self.capability_epoch=secrets.token_hex(16);self.audit_path=root/"audit.json";self.audit=[];self.audit_error="";self.maintenance_stop=threading.Event();self.maintenance_thread=None;self.maintenance_interval=30
+            saved=from_json(read_private(self.config_path));self.config.update(saved)
+            # Earlier versions did not record whether an overflow dropped IDs;
+            # even a now-small list cannot prove no IDs were omitted. Only a
+            # pristine never-configured legacy record is safe to initialize.
+            pristine="denylist_overflow" in saved or ({k:v for k,v in self.config.items() if k not in {"secret","denylist_overflow"}}=={k:v for k,v in defaults.items() if k not in {"secret","denylist_overflow"}} and not pending_metadata(root/"audit.json") and not pending_metadata(self.restriction_path) and not pending_metadata(self.execution_path))
+            if "denylist_overflow" not in saved and not pristine:
+                self.config["denylist_overflow"]=True;self.config["consent"]=False;self.config["approved_callers"]=[]
+        else:
+            if pending_metadata(self.restriction_path) or pending_metadata(self.execution_path):raise PoolError("Worker config missing with pending restricted execution; startup refused",503)
+            atomic_json(self.config_path,self.config)
+        if pending_metadata(self.restriction_path):
+            try:self.recover_restriction_intent()
+            except (OSError,ValueError,TypeError,PoolError,KeyError):raise PoolError("Pending worker revocation could not be recovered; startup refused",503) from None
+        self.execution_quarantine=pending_metadata(self.execution_path)
+        self.settings_revision=0;self.admission_revision=0;self.last_error="";self.config_error="";self.capability_epoch=secrets.token_hex(16);self.audit_path=root/"audit.json";self.audit=[];self.audit_error="";self.maintenance_stop=threading.Event();self.maintenance_thread=None;self.maintenance_interval=30
         if self.audit_path.exists():
             try:
                 old=from_json(read_private(self.audit_path))
@@ -473,6 +670,10 @@ class Worker:
         cutoff=time.time()-self.config["audit_days"]*86400
         before=len(self.audit);self.audit=[r for r in self.audit if r.get("received_at",0)>=cutoff][-self.config["audit_count"]:]
         return len(self.audit)!=before
+    def verify_state_root(self):
+        if directory_identity(self.root)!=self.state_identity:raise PoolError("Worker state directory replaced; refuse authority",503)
+        private_dir(self.root,create=False)
+        if self._state_owner:self._state_owner.verify()
     def start_maintenance(self):
         if self.maintenance_thread:return
         def maintain():
@@ -482,18 +683,23 @@ class Worker:
     def stop_maintenance(self):
         self.maintenance_stop.set()
         if self.maintenance_thread:self.maintenance_thread.join(timeout=1)
+    def pause_admission(self):
+        # Owner intents and automatic restrictive transitions invalidate any
+        # previously reviewed resume request, even if already paused.
+        self.paused=True;self.session_until=0;self.admission_revision+=1
     def save_audit(self,allow_reset=False):
         if self.audit_error.startswith("Audit file unreadable") and not allow_reset:
-            self.paused=True;self.session_until=0;return False
+            self.pause_admission();return False
         try:
-            self.prune_audit();atomic_json(self.audit_path,self.audit);self.audit_error="";return True
+            self.verify_state_root();self.prune_audit();atomic_json(self.audit_path,self.audit);self.audit_error="";return True
         except Exception:
             self.audit_error="Local metadata audit unavailable; worker paused"
-            self.paused=True;self.session_until=0
+            self.pause_admission()
             if self.active:
                 active=self.jobs.get(self.active)
                 if active:
-                    active.cancel=True;active.suppressed=True;active.events.clear();active.result=None;active.bytes=0
+                    active.cancel=True;active.suppressed=True;active.events.clear();active.result=None;active.bytes=0;active.result_bytes=0
+                    if active.state=="running":active.state="cancelling"
             return False
     def audit_record(self,j):
         record={"job":j.id,"caller_id":j.principal["id"],"caller_name":j.principal["name"],"project":j.project,"model":j.model_alias,"lane":j.principal["lane"],"purpose":j.principal["purpose"],"received_at":j.received_wall,"started_at":j.started_wall,"ended_at":j.ended_wall,"duration_seconds":round(max(0,j.ended_wall-(j.started_wall or j.received_wall)),3) if j.ended_wall is not None else None,"status":j.state}
@@ -515,39 +721,90 @@ class Worker:
     def remembered(self,principal):
         return any(all(c.get(k)==principal[k] for k in ("id","name","project")) for c in self.config["approved_callers"])
     def authorized_job(self,j):
-        return self.config["consent"] and j.project in self.config["projects"] and j.principal["id"] not in self.config["denied_callers"]
+        return self.config["denylist_overflow"] is False and self.config["consent"] and j.project in self.config["projects"] and j.principal["id"] not in self.config["denied_callers"]
     def grant_caller(self,d):
         # Owner may grant only an actual reviewed identity from pending/active
         # context or local audit metadata, never a caller-provided header.
         cid=uuidstr(d.get("id"));project=project_name(d.get("project"))
         if d.get("confirmed") is not True:raise PoolError("Confirm this host-side individual grant")
         with self.lock:
-            if cid in self.config["denied_callers"] or project not in self.config["projects"]:raise PoolError("Restore caller/project permission first")
+            if self.config["denylist_overflow"] is not False or cid in self.config["denied_callers"] or project not in self.config["projects"]:raise PoolError("Restore caller/project permission first")
             known=next((j.principal for j in self.jobs.values() if j.principal.get("id")==cid and j.project==project),None)
             if not known:
                 r=next((r for r in reversed(self.audit) if r.get("caller_id")==cid and r.get("project")==project),None)
                 if r:known={"id":cid,"name":r["caller_name"],"project":project}
             if not known:raise PoolError("Review a caller job before granting timed-session access",404)
             self.remember_caller(known);return self.state()
+    def restriction_snapshot(self):
+        # Restrictive metadata only; no prompt, token, key, name or endpoint.
+        return {"version":1,"revoked":self.config["consent"] is not True,"projects":list(self.config["projects"]),"approved":[[x["id"],x["project"]] for x in self.config["approved_callers"]],"denied":list(self.config["denied_callers"]),"overflow":self.config["denylist_overflow"] is not False}
+    def apply_restriction_intent(self,intent):
+        if type(intent) is not dict or set(intent)!={"version","revoked","projects","approved","denied","overflow"} or type(intent["version"]) is not int or intent["version"]!=1 or type(intent["revoked"]) is not bool or type(intent["overflow"]) is not bool:raise PoolError("Invalid worker restriction intent")
+        if type(intent["projects"]) is not list or len(intent["projects"])>32 or type(intent["denied"]) is not list or len(intent["denied"])>257 or type(intent["approved"]) is not list or len(intent["approved"])>256:raise PoolError("Invalid worker restriction intent")
+        projects={project_name(x) for x in intent["projects"]};denied={uuidstr(x) for x in intent["denied"]};approved=set()
+        for pair in intent["approved"]:
+            if type(pair) is not list or len(pair)!=2:raise PoolError("Invalid worker restriction intent")
+            approved.add((uuidstr(pair[0]),project_name(pair[1])))
+        # Replay only removes authority, even if a prospective config was saved
+        # before the prior process stopped. A union overflow stays sticky.
+        self.config["projects"]=[x for x in self.config["projects"] if x in projects]
+        combined=list(dict.fromkeys(self.config["denied_callers"]+sorted(denied)))
+        overflow=self.config["denylist_overflow"] is not False or intent["overflow"] or len(combined)>257
+        self.config["denylist_overflow"]=overflow;self.config["denied_callers"]=combined[:257]
+        self.config["consent"]=self.config["consent"] is True and not intent["revoked"] and not overflow
+        self.config["approved_callers"]=[x for x in self.config["approved_callers"] if self.config["consent"] and (x["id"],x["project"]) in approved and x["id"] not in self.config["denied_callers"] and x["project"] in self.config["projects"]]
+    def recover_restriction_intent(self):
+        self.apply_restriction_intent(from_json(read_private(self.restriction_path)))
+        atomic_json(self.config_path,self.config)
+        self.restriction_path.unlink()
     def write_prospective_config(self,prospective):
         """Do not expose an expanded/changed permission before durable storage."""
+        try:self.verify_state_root()
+        except (OSError,PoolError):self.pause_admission();raise PoolError("Worker state identity unavailable; no permission change",503) from None
+        if pending_metadata(self.restriction_path):
+            self.pause_admission()
+            try:self.recover_restriction_intent()
+            except (OSError,ValueError,TypeError,PoolError,KeyError):raise PoolError("Pending worker revocation recovery failed; worker remains paused",503) from None
+            self.settings_revision+=1;self.capability_epoch=secrets.token_hex(16)
+            self.config_error="Pending revocation recovered; reload and review settings before saving."
+            raise PoolError(self.config_error,409)
         try:atomic_json(self.config_path,prospective)
         except (OSError,ValueError,TypeError) as e:
-            self.paused=True;self.session_until=0
+            self.pause_admission()
             self.config_error="Configuration write failed; prior in-memory settings preserved. Worker paused until a successful settings save."
             self.last_error=self.config_error
             raise PoolError(self.config_error,503) from None
-        self.config=prospective
+        self.config=prospective;self.admission_revision+=1
     def persist_restrictive_config(self):
         """Restriction is already effective in memory; never roll it back."""
-        self.capability_epoch=secrets.token_hex(16)
+        try:self.verify_state_root()
+        except (OSError,PoolError):
+            self.pause_admission();self.config_error="State directory identity unavailable; restriction in memory only, durability unverified.";raise PoolError(self.config_error,503) from None
+        self.capability_epoch=secrets.token_hex(16);self.admission_revision+=1
+        intent_saved=False;prior_intent_valid=False;prior_intent_present=False;prior_intent_unknown=False
+        try:
+            prior_intent_present=pending_metadata(self.restriction_path)
+            if prior_intent_present:self.apply_restriction_intent(from_json(read_private(self.restriction_path)))
+            prior_intent_valid=True
+            atomic_json(self.restriction_path,self.restriction_snapshot());intent_saved=True
+        except (OSError,ValueError,TypeError,PoolError,KeyError):prior_intent_unknown=not prior_intent_valid
         try:atomic_json(self.config_path,self.config)
         except (OSError,ValueError,TypeError):
-            self.paused=True;self.session_until=0
+            self.pause_admission()
             for j in self.jobs.values():self.suppress(j)
-            self.config_error="Revocation applied in this running worker only; saved permissions may be older. Worker paused. Review and save settings successfully before resuming or restarting."
+            detail=" Recovery intent saved; startup will replay it before accepting work." if intent_saved else " Neither main config nor current recovery intent was saved; restart may restore older permissions."
+            if not intent_saved and prior_intent_present and prior_intent_valid:detail+=" Earlier recovery intent was read independently; it may recover only earlier restrictions."
+            elif not intent_saved and prior_intent_unknown:detail+=" Prior recovery metadata could not be validated; startup may refuse recovery."
+            self.config_error="Revocation applied in this running worker; saved permissions may be older. Worker paused."+detail
             self.last_error=self.config_error
             raise PoolError(self.config_error,503) from None
+        try:
+            if pending_metadata(self.restriction_path):
+                if not prior_intent_valid:raise PoolError("Invalid prior restriction intent")
+                self.restriction_path.unlink()
+        except (OSError,PoolError):
+            self.pause_admission();self.config_error="Revocation saved; pending recovery metadata could not be cleared. Worker remains paused."
+            self.last_error=self.config_error;raise PoolError(self.config_error,503) from None
     def remember_caller(self,p):
         # Called only by an authenticated owner decision.
         if not self.remembered(p):
@@ -556,15 +813,19 @@ class Worker:
     def revoke_local_caller(self,d):
         cid=uuidstr(d.get("id"))
         if d.get("confirmed") is not True:raise PoolError("Confirm host-side caller revocation")
-        with self.lock:
+        with self.dispatch_lock,self.poll_egress_lock,self.lock:
             if cid not in self.config["denied_callers"]:
                 if len(self.config["denied_callers"])>=256:
                     # Never allow a full denylist to block revocation. Reserve
                     # one emergency deny entry, revoke whole-worker consent,
                     # and suppress all work until owner frees a list entry.
-                    self.paused=True;self.session_until=0
+                    self.pause_admission()
                     self.config["consent"]=False;self.config["approved_callers"]=[]
                     if len(self.config["denied_callers"])==256:self.config["denied_callers"].append(cid)
+                    else:
+                        # An omitted revocation cannot be recovered by restoring
+                        # an unrelated entry. Stay fail-closed even after restart.
+                        self.config["denylist_overflow"]=True
                     self.settings_revision+=1
                     for j in self.jobs.values():self.suppress(j)
                     self.persist_restrictive_config()
@@ -583,10 +844,10 @@ class Worker:
     def revoke_local_project(self,d):
         project=project_name(d.get("project"))
         if d.get("confirmed") is not True:raise PoolError("Confirm host-side project revocation")
-        with self.lock:
+        with self.dispatch_lock,self.poll_egress_lock,self.lock:
             self.config["projects"]=[x for x in self.config["projects"] if x!=project]
             self.config["approved_callers"]=[x for x in self.config["approved_callers"] if x["project"]!=project]
-            if not self.config["projects"]:self.paused=True;self.session_until=0
+            if not self.config["projects"]:self.pause_admission()
             self.settings_revision+=1
             for j in self.jobs.values():
                 if j.project==project:self.suppress(j)
@@ -598,6 +859,8 @@ class Worker:
     def expire(self):
         if hasattr(self,"audit") and self.prune_audit():self.save_audit()
         now=time.monotonic()
+        if self.session_until and now>=self.session_until:
+            self.session_until=0;self.admission_revision+=1
         if self.active:
             j=self.jobs[self.active]
             if j.state=="approval" and now-j.created>=120: self.finish(j,"expired","Local approval timed out")
@@ -614,20 +877,29 @@ class Worker:
     def retained_capacity(self):
         return len(self.jobs)<64 and self.retained_bytes()+MAX_RESULT<=MAX_RETAINED_RESULTS
     def finish(self,j,state,error=""):
-        j.state=state; j.error=error; j.ended=time.monotonic();j.ended_wall=time.time(); j.request={}
-        if j.principal and not self.audit_record(j):
-            j.state="failed";j.error="Local audit unavailable; output withheld";j.suppressed=True;j.events.clear();j.result=None;j.bytes=0;j.result_bytes=0
+        j.error=error; j.ended=time.monotonic();j.ended_wall=time.time(); j.request={}
+        # Publish the terminal state last, after audit and admission state settle.
+        snapshot=copy.copy(j);snapshot.state=state
+        if j.principal and not self.audit_record(snapshot):
+            state="failed";j.error="Local audit unavailable; output withheld";j.suppressed=True;j.events.clear();j.result=None;j.bytes=0;j.result_bytes=0
+        if j.execution_state in {"POSSIBLY_SENT","DRAIN_UNCERTAIN"}:
+            # Logical completion, even success, cannot attest physical release.
+            # There is no verified generic backend adapter in this candidate.
+            j.execution_state="DRAIN_UNCERTAIN";self.execution_quarantine=True;self.pause_admission()
+        j.dispatch_callback=None
         if self.active==j.id: self.active=None
+        j.state=state
     def status(self):
         with self.lock:
-            self.expire()
+            self.verify_state_root();self.expire()
             active=self.jobs.get(self.active)
-            return {"version":VERSION,"capability_epoch":self.capability_epoch,"state":"busy" if active else ("paused" if self.paused else "online"),"accepting":not self.paused and self.config["consent"] and bool(self.config["model"]) and bool(self.config["projects"]) and self.retained_capacity(),"projects":self.config["projects"],"max_tokens":self.config["max_tokens"],"active":active.id if active else None,"active_state":active.state if active else None,"alias":self.config["alias"],"tools":self.config["tools"],"efforts":self.config["efforts"],"context":self.config["context"],"estimated_tps":self.observed_tps or self.config["estimated_tps"],"observed_tps":self.observed_tps,"declared_ttft":self.config["declared_ttft"],"observed_ttft":self.observed_ttft,"observed_decode_tps":self.observed_decode_tps,"observed_prompt_tokens":self.observed_prompt_tokens,"memory_budget_mib":self.config["memory_budget_mib"],"task_modes":self.config["task_modes"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"]}
+            return {"version":VERSION,"capability_epoch":self.capability_epoch,"state":"busy" if active else ("paused" if self.paused else "online"),"accepting":self.config["denylist_overflow"] is False and not self.execution_quarantine and not pending_metadata(self.execution_path) and not pending_metadata(self.restriction_path) and not self.paused and self.config["consent"] and bool(self.config["model"]) and bool(self.config["projects"]) and self.retained_capacity(),"projects":self.config["projects"],"max_tokens":self.config["max_tokens"],"active":active.id if active else None,"active_state":active.state if active else None,"alias":self.config["alias"],"tools":self.config["tools"],"efforts":self.config["efforts"],"context":self.config["context"],"estimated_tps":self.observed_tps or self.config["estimated_tps"],"observed_tps":self.observed_tps,"declared_ttft":self.config["declared_ttft"],"observed_ttft":self.observed_ttft,"observed_decode_tps":self.observed_decode_tps,"observed_prompt_tokens":self.observed_prompt_tokens,"memory_budget_mib":self.config["memory_budget_mib"],"task_modes":self.config["task_modes"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"]}
     def state(self):
         with self.lock:
             s=self.status()
+            s["release_mode"]=self.release_mode
             j=self.jobs.get(self.active)
-            s.update({"endpoint":self.config["endpoint"],"model":self.config["model"],"has_local_api_key":bool(self.config["local_api_key"]),"declared_tps":self.config["estimated_tps"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"],"consent":self.config["consent"],"session_seconds":max(0,int(self.session_until-time.monotonic())),"pending":None,"active_preview":None,"approved_callers":list(self.config["approved_callers"]),"denied_callers":list(self.config["denied_callers"]),"audit_count":self.config["audit_count"],"audit_days":self.config["audit_days"],"audit_error":self.audit_error,"last_error":self.config_error or self.last_error,"settings_revision":self.settings_revision})
+            s.update({"endpoint":self.config["endpoint"],"model":self.config["model"],"has_local_api_key":bool(self.config["local_api_key"]),"declared_tps":self.config["estimated_tps"],"critical_quality_confirmed":self.config["critical_quality_confirmed"],"allow_auto_reasoning":self.config["allow_auto_reasoning"],"max_seconds":self.config["max_seconds"],"consent":self.config["consent"],"session_seconds":max(0,int(self.session_until-time.monotonic())),"pending":None,"active_preview":None,"approved_callers":list(self.config["approved_callers"]),"denied_callers":list(self.config["denied_callers"]),"audit_count":self.config["audit_count"],"audit_days":self.config["audit_days"],"audit_error":self.audit_error,"denylist_overflow":self.config["denylist_overflow"] is not False,"execution_quarantined":not self.active and (self.execution_quarantine or pending_metadata(self.execution_path)),"last_error":self.config_error or ("Physical execution release unverified; host inspection required" if self.execution_quarantine and not self.active else ("Host denylist overflowed; worker re-enrollment required" if self.config["denylist_overflow"] is not False else self.last_error)),"settings_revision":self.settings_revision,"admission_revision":self.admission_revision})
             if j and not j.suppressed and self.authorized_job(j):
                 preview={"id":j.id,"project":j.project,"principal":j.principal,"model":j.model_alias,"request":j.request,"state":j.state,"started_at":j.started_wall,"received_at":j.received_wall}
                 if j.state=="approval":s["pending"]=preview
@@ -637,6 +909,7 @@ class Worker:
         with self.lock:
             if check_revision and (type(d.get("expected_revision"))is not int or d["expected_revision"]!=self.settings_revision):raise PoolError("Permission settings changed. Reload before saving",409)
             if self.active: raise PoolError("Finish or cancel the active job before changing settings",409)
+            if self.config["denylist_overflow"] is not False:raise PoolError("Host denylist overflowed; re-enroll worker under a new identity after reviewing revocations",409)
             if len(self.config["denied_callers"])>256:raise PoolError("Resolve full host denylist before reauthorizing worker",409)
             projects=d.get("projects")
             if not isinstance(projects,list) or not 1<=len(projects)<=32: raise PoolError("Provide one or more approved project identifiers")
@@ -664,17 +937,17 @@ class Worker:
             prospective=copy.deepcopy(self.config)
             prospective.update(endpoint=endpoint,model=model,projects=projects,max_tokens=max_tokens,max_seconds=max_seconds,alias=alias,context=context,estimated_tps=estimated_tps,tools=d.get("tools",False),efforts=list(dict.fromkeys(efforts)),task_modes=list(dict.fromkeys(modes)),declared_ttft=ttft,memory_budget_mib=memory,critical_quality_confirmed=qualified,allow_auto_reasoning=allow_auto,audit_count=audit_count,audit_days=audit_days,consent=True)
             if key:prospective["local_api_key"]=key
-            elif d.get("clear_key") is True:prospective["local_api_key"]=""
+            elif d.get("clear_key") is True or local_url(endpoint)!=local_url(self.config["endpoint"]):prospective["local_api_key"]=""
             prospective["approved_callers"]=[x for x in prospective["approved_callers"] if x["project"] in projects]
             # Validate and persist the entire new settings record before making
             # it visible to routing or inference under the capability epoch.
             self.write_prospective_config(prospective)
-            self.config_error="";self.paused=True;self.session_until=0;self.settings_revision+=1;self.capability_epoch=secrets.token_hex(16);self.last_error="";self.save_audit()
+            self.config_error="";self.pause_admission();self.settings_revision+=1;self.capability_epoch=secrets.token_hex(16);self.last_error="";self.save_audit()
             self.observed_tps=self.observed_ttft=self.observed_decode_tps=self.observed_prompt_tokens=None
             return self.state()
     def pause(self,revoke=False):
-        with self.lock:
-            self.paused=True; self.session_until=0
+        with self.dispatch_lock,self.poll_egress_lock,self.lock:
+            self.pause_admission()
             if revoke:
                 self.config["consent"]=False;self.config["approved_callers"]=[];self.settings_revision+=1
                 for j in self.jobs.values():self.suppress(j)
@@ -682,9 +955,13 @@ class Worker:
             if self.active:
                 j=self.jobs[self.active]; self.suppress(j)
             return self.state()
-    def resume(self,d):
+    def resume(self,d,check_revision=False):
         with self.lock:
-            if self.config_error:raise PoolError("Resolve configuration storage by successfully reviewing and saving settings before resuming",409)
+            self.verify_state_root();self.expire()
+            if check_revision and (type(d.get("expected_revision")) is not int or d["expected_revision"]!=self.settings_revision or type(d.get("expected_admission_revision")) is not int or d["expected_admission_revision"]!=self.admission_revision):raise PoolError("Permission or admission state changed. Reload before resuming",409)
+            if self.execution_quarantine or pending_metadata(self.execution_path):raise PoolError("Physical execution release unverified; worker quarantined",409)
+            if self.config["denylist_overflow"] is not False:raise PoolError("Host denylist overflowed; worker re-enrollment required",409)
+            if self.config_error or pending_metadata(self.restriction_path):raise PoolError("Resolve configuration storage by successfully reviewing and saving settings before resuming",409)
             if not self.config["consent"] or not self.config["model"] or not self.config["projects"]: raise PoolError("Complete consent and worker settings first")
             if self.audit_error.startswith("Audit file unreadable"):raise PoolError("Inspect the local audit file or explicitly clear it before resuming")
             if self.audit_error and not self.save_audit():raise PoolError("Resolve local audit storage before resuming")
@@ -693,30 +970,46 @@ class Worker:
                 mins=d.get("minutes")
                 if type(mins)is not int or not 1<=mins<=60 or d.get("approve_all") is not True: raise PoolError("Explicit time-limited session approval required")
                 until=time.monotonic()+60*mins
-            self.paused=False; self.session_until=until
+            self.paused=False; self.session_until=until;self.admission_revision+=1
             return self.state()
     def start(self,j):
         j.state="running";j.started=time.monotonic();j.started_wall=time.time()
+        j.dispatch_epoch=self.capability_epoch
+        if self.native_backend:j.dispatch_callback=lambda send,deadline:self.dispatch_backend(j,send,deadline)
         if not self.audit_record(j):self.finish(j,"failed","Local audit unavailable");return
-        threading.Thread(target=self.run,args=(j,),daemon=True,name="inference-"+j.id[:8]).start()
+        try:
+            threading.Thread(target=self.run,args=(j,),daemon=True,name="inference-"+j.id[:8]).start()
+        except RuntimeError:
+            # Thread.start failed before dispatch; no backend request was made.
+            self.finish(j,"failed","Could not start local inference thread")
     def cancel_job(self,j):
         if j.state=="approval": self.finish(j,"cancelled","Cancelled before inference")
         elif j.state=="running": j.cancel=True; j.state="cancelling";self.audit_record(j)
     def approve(self,d):
         with self.lock:
-            self.expire()
+            self.verify_state_root();self.expire()
             j=self.jobs.get(uuidstr(d.get("id")))
             if not j or j.state!="approval": raise PoolError("Job no longer awaits approval",409)
+            if d.get("allow") is True:
+                try:blocked=self.execution_quarantine or pending_metadata(self.execution_path) or pending_metadata(self.restriction_path)
+                except PoolError:
+                    self.pause_admission();self.finish(j,"declined","Pending metadata cannot be verified");raise
+                if blocked:
+                    self.pause_admission();self.finish(j,"declined","Execution or restriction recovery pending");raise PoolError("Worker admission blocked by pending recovery",409)
             if d.get("allow") is True and not self.paused and self.authorized_job(j) and not j.suppressed:
                 if d.get("remember") is True:self.remember_caller(j.principal)
                 self.start(j)
             else: self.finish(j,"declined","Worker owner declined or permission revoked")
             return self.state()
     def rpc(self,d):
+        if isinstance(d,dict) and d.get("op")=="cancel":
+            with self.dispatch_lock,self.poll_egress_lock:return self._rpc(d)
+        return self._rpc(d)
+    def _rpc(self,d):
         if not isinstance(d,dict): raise PoolError("Object required")
         op=d.get("op")
         with self.lock:
-            self.expire()
+            self.verify_state_root();self.expire()
             if op=="status": return self.status()
             if op=="submit":
                 if d.get("protocol_version")!=VERSION:raise PoolError("Submit protocol incompatible",409)
@@ -724,12 +1017,15 @@ class Worker:
                 jid=uuidstr(d.get("id"));name=project_name(d.get("project"))
                 req=validate_request(d.get("request"))
                 principal=principal_record(d.get("principal"),name,lane_for(req["model"]))
+                if self.config["denylist_overflow"] is not False:return {"accepted":False,"reason":"Host denylist overflowed; worker re-enrollment required"}
                 if principal["id"] in self.config["denied_callers"]:return {"accepted":False,"reason":"Host revoked this individual caller"}
                 if jid in self.jobs:
                     j=self.jobs[jid]
                     if j.principal!=principal or not self.authorized_job(j) or j.suppressed:return {"accepted":False,"reason":"Host permission unavailable"}
                     return {"accepted":True,"state":j.state,"id":jid}
-                if self.paused or not self.config["consent"] or name not in self.config["projects"]:return {"accepted":False,"reason":"Worker paused or project not approved"}
+                try:blocked=self.execution_quarantine or pending_metadata(self.execution_path) or pending_metadata(self.restriction_path)
+                except PoolError:self.pause_admission();raise
+                if self.paused or blocked or not self.config["consent"] or name not in self.config["projects"]:return {"accepted":False,"reason":"Worker paused or project not approved"}
                 if self.active:return {"accepted":False,"reason":"Worker busy"}
                 if not self.retained_capacity():return {"accepted":False,"reason":"Worker result retention capacity temporarily full"}
                 alias=alias_for(req["model"]); effort=effort_for(req)
@@ -758,18 +1054,91 @@ class Worker:
             if not self.authorized_job(j):self.suppress(j)
             if j.suppressed:return {"state":"cancelling" if j.state=="cancelling" else "cancelled","error":"Host withheld output after cancellation or revocation","events":[],"next_offset":offset,"more":False,"result":None}
             if offset>len(j.events): raise PoolError("Invalid event cursor")
-            events=j.events[offset:offset+128]
-            return {"state":j.state,"error":j.error,"events":events,"next_offset":offset+len(events),"more":offset+len(events)<len(j.events),"result":j.result if j.state=="done" else None}
+            # The RPC JSON encodes each event string again. Bound the encoded
+            # envelope, not only raw retained event bytes. Return the result on
+            # the final page, including a result-only page if needed.
+            page={"state":j.state,"error":j.error,"events":[],"next_offset":offset,"more":True,"result":None}
+            limit=MAX_RESULT+MAX_REQUEST
+            # Reserve cursor and boolean growth; each encoded event accounts for
+            # its own quotes/escapes and one possible separator.
+            remaining=limit-len(as_json(page))-32
+            for event in j.events[offset:offset+128]:
+                size=len(as_json(event))+1
+                if size>remaining:break
+                page["events"].append(event);remaining-=size
+            page["next_offset"]=offset+len(page["events"])
+            if page["next_offset"]==len(j.events):
+                result=j.result if j.state=="done" else None
+                page["more"]=False;page["result"]=result
+                if len(as_json(page))>limit:
+                    page["more"]=True;page["result"]=None
+            if (page["more"] and not page["events"]) or len(as_json(page))>limit:
+                raise PoolError("Worker poll page exceeds transport limit",502)
+            return page
+    def dispatch_backend(self,j,send,deadline):
+        # Serialize only the last authorization check and bounded request write
+        # against explicit host pause/revoke/cancel. Do not hold the broad state
+        # lock while writing or reading backend traffic.
+        with self.dispatch_lock:
+            def check_locked():
+                if time.monotonic()>=deadline:raise Undispatched("Inference deadline reached before request write",504)
+                try:
+                    self.verify_state_root();blocked=self.execution_quarantine or pending_metadata(self.execution_path) or pending_metadata(self.restriction_path)
+                except (OSError,PoolError):
+                    self.execution_quarantine=True;self.pause_admission();raise Undispatched("Pending recovery metadata unavailable before POST; worker quarantined",503) from None
+                if blocked:self.pause_admission();raise Undispatched("Pending recovery blocks request before POST",409)
+                if self.active!=j.id or self.jobs.get(j.id) is not j or j.state!="running" or j.cancel or j.suppressed or self.paused or j.dispatch_epoch!=self.capability_epoch or not self.authorized_job(j):
+                    raise Undispatched("Dispatch authorization changed before request write",409)
+            with self.lock:check_locked()
+            def mark_possible_send(still_ready):
+                with self.lock:
+                    check_locked()
+                    doc={"version":1,"nonce":secrets.token_hex(32),"job":j.id,"epoch":j.dispatch_epoch,"caller":j.principal["id"],"project":j.project,"state":"physical_release_unverified"}
+                    self.execution_quarantine=True
+                    try:claim_execution_marker(self.execution_path,doc)
+                    except (OSError,ValueError,TypeError,PoolError):
+                        self.pause_admission();raise Undispatched("Exclusive execution recovery claim or durable barrier failed before POST; worker quarantined",503) from None
+                    try:self.verify_state_root()
+                    except (OSError,PoolError):self.pause_admission();raise Undispatched("Worker state identity changed before POST; marker retained",503) from None
+                    if time.monotonic()>=deadline or not still_ready():
+                        # The actual POST has not been initiated at this gate.
+                        try:self.verify_state_root();clear_owned_unsent_marker(self.execution_path,doc);self.execution_quarantine=False
+                        except (OSError,ValueError,TypeError,PoolError):self.pause_admission();raise Undispatched("Proven unsent request; recovery marker cleanup uncertain, worker quarantined",503) from None
+                        reason="Inference deadline reached" if time.monotonic()>=deadline else "Dispatch write deadline reached"
+                        raise Undispatched(reason+" before request write after recovery metadata save",504)
+                    j.execution_claim=doc;j.execution_state="POSSIBLY_SENT"
+            send(mark_possible_send)
     def run(self,j):
         # Until the actual blocking model request returns this worker remains busy,
         # even if a remote client disconnects or the local owner presses Cancel.
         try:
             with self.lock:config=self.config.copy()
-            result=self.backend(j,config,lambda ev:self.append_event(j,ev),lambda:j.cancel)
+            def cancelled():
+                with self.lock:return j.cancel
+            if self.release_mode!="disabled":
+                try:inventory=backend_idle(self.release_mode,config,j.started+j.max_time)
+                except Exception:
+                    with self.lock:self.pause_admission()
+                    raise Undispatched("Dedicated backend idle preflight failed; verify mode, model, key and idle status",503) from None
+            result=self.backend(j,config,lambda ev:self.append_event(j,ev),cancelled)
+            if self.release_mode!="disabled" and j.execution_state=="POSSIBLY_SENT":
+                # This point requires a clean protocol terminal boundary. A
+                # cancellation drains here too, but never exposes output. A
+                # timeout, malformed reply or disconnect retains the claim.
+                if backend_idle(self.release_mode,config,j.started+j.max_time)!=inventory:
+                    raise PoolError("Dedicated backend inventory changed",503)
+                with self.lock:
+                    self.verify_state_root()
+                    if self.active!=j.id or self.jobs.get(j.id) is not j or not j.execution_claim or read_private(self.execution_path)!=as_json(j.execution_claim):
+                        raise PoolError("Execution marker identity changed",503)
+                    self.execution_path.unlink();sync_parent_directory(self.execution_path)
+                    self.execution_quarantine=False;j.execution_state="RELEASE_VERIFIED"
             try:result_size=len(as_json(result)) if result is not None else 0
             except (ValueError,TypeError,UnicodeError,RecursionError):raise DefinitiveBackendFailure("Invalid completed model result") from None
             with self.lock:
-                if j.cancel:self.finish(j,"cancelled","Inference returned after cancellation")
+                if j.cancel:
+                    if j.execution_state=="POSSIBLY_SENT":j.execution_state="DRAIN_UNCERTAIN"
+                    self.finish(j,"cancelled","Inference returned after cancellation")
                 elif time.monotonic()-j.started>j.max_time:
                     self.last_error="Inference deadline exceeded (backend returned)";self.finish(j,"failed","Task exceeded inference time")
                 else:
@@ -794,14 +1163,17 @@ class Worker:
                 reason=str(e) if isinstance(e,PoolError) else "Local inference failed ("+type(e).__name__+")"
                 # Transport failure/time limit may leave backend computing: fail closed,
                 # visibly pause until owner confirms it is ready again.
-                self.last_error="Backend request failed after complete response" if isinstance(e,DefinitiveBackendFailure) else "Backend transport or completion uncertain; worker paused"
-                if not isinstance(e,DefinitiveBackendFailure):self.paused=True;self.session_until=0
+                if j.execution_state=="POSSIBLY_SENT":j.execution_state="DRAIN_UNCERTAIN"
+                if isinstance(e,Undispatched):self.last_error="Request not dispatched: "+reason[:150]
+                else:
+                    self.last_error="Backend request failed after complete response" if isinstance(e,DefinitiveBackendFailure) else "Backend transport or completion uncertain; worker paused"
+                    if not isinstance(e,DefinitiveBackendFailure):self.pause_admission()
                 self.finish(j,"cancelled" if j.cancel else "failed",reason[:200])
     def append_event(self,j,event):
         with self.lock:
             if j.cancel or j.suppressed:return False
             size=len(event.encode("utf-8"))
-            if j.bytes+size>MAX_RESULT or len(j.events)>=MAX_EVENTS:raise PoolError("Streaming response exceeded size limit")
+            if size>MAX_SSE_EVENT or j.bytes+size>MAX_RESULT or len(j.events)>=MAX_EVENTS:raise PoolError("Streaming response exceeded size limit")
             if not j.first_token:
                 obj=from_json(event.encode("utf-8"))
                 if isinstance(obj,dict) and isinstance(obj.get("choices"),list) and any(isinstance(c,dict) and isinstance(c.get("delta"),dict) and (c["delta"].get("content") or c["delta"].get("tool_calls") or c["delta"].get("reasoning_content") or c["delta"].get("reasoning")) for c in obj.get("choices",[])):
@@ -827,18 +1199,39 @@ class Worker:
             # loopback socket so a watchdog can interrupt even an HTTPResponse
             # that detached the original socket during Connection: close.
             remaining=deadline-time.monotonic()
-            if remaining<=0:raise PoolError("Local model inference time limit exceeded",504)
+            if remaining<=0:raise Undispatched("Inference deadline reached before request write",504)
             conn.timeout=remaining
             conn.connect()
             remaining=deadline-time.monotonic()
-            if remaining<=0:raise PoolError("Local model inference time limit exceeded",504)
+            if remaining<=0:raise Undispatched("Inference deadline reached before request write",504)
             abort_sock=conn.sock.dup()
             def abort_deadline():
                 expired.set()
                 try:abort_sock.shutdown(socket.SHUT_RDWR)
                 except OSError:pass
             watchdog=threading.Timer(remaining,abort_deadline);watchdog.daemon=True;watchdog.start()
-            conn.request("POST","/v1/chat/completions",body=as_json(req),headers=headers)
+            body=as_json(req)
+            def send_post(mark_possible_send=lambda *_:None):
+                # Bound the short dispatch section independently of the full
+                # inference deadline; shutdown interrupts this owned socket.
+                send_expired=threading.Event()
+                def abort_send():
+                    send_expired.set()
+                    try:abort_sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:pass
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise Undispatched("Inference deadline reached before request write",504)
+                limit=min(DISPATCH_WRITE_SECONDS,remaining);send_deadline=time.monotonic()+limit;conn.sock.settimeout(limit)
+                timer=threading.Timer(limit,abort_send);timer.daemon=True;timer.start()
+                try:
+                    if send_expired.is_set() or expired.is_set() or time.monotonic()>=send_deadline or time.monotonic()>=deadline:raise Undispatched(("Inference deadline" if time.monotonic()>=deadline or expired.is_set() else "Dispatch write deadline")+" reached before request write",504)
+                    mark_possible_send(lambda:not send_expired.is_set() and not expired.is_set() and time.monotonic()<send_deadline and time.monotonic()<deadline)
+                    conn.request("POST","/v1/chat/completions",body=body,headers=headers)
+                finally:timer.cancel();timer.join(timeout=1)
+                if send_expired.is_set() or time.monotonic()>=send_deadline:raise PoolError("Backend request write exceeded bounded dispatch time",504)
+                conn.sock.settimeout(max(.001,deadline-time.monotonic()))
+            if j.dispatch_callback:j.dispatch_callback(send_post,deadline)
+            else:send_post() # Direct isolated backend fixtures only; production uses the fence.
             res=conn.getresponse()
             def read_complete():
                 chunks=[];num=0
@@ -872,12 +1265,12 @@ class Worker:
             if res.getheader("Content-Type","").split(";",1)[0].strip().lower()!="text/event-stream":
                 read_complete()
                 raise DefinitiveBackendFailure("Local model did not provide SSE streaming",502)
-            fields=[];field_bytes=0;invalid=False
+            fields=[];field_bytes=0;invalid=False;invalid_reason="Invalid SSE response"
             def handle_event(event):
-                nonlocal invalid
+                nonlocal invalid,invalid_reason
                 if event=="[DONE]":
                     if expired.is_set() or time.monotonic()>=deadline:raise PoolError("Local model inference time limit exceeded",504)
-                    if invalid:raise DefinitiveBackendFailure("Invalid SSE response; backend reached terminal marker",502)
+                    if invalid:raise DefinitiveBackendFailure(invalid_reason+"; backend reached terminal marker",502)
                     return True
                 if invalid:return False
                 try:
@@ -890,7 +1283,11 @@ class Worker:
                     # Continue bounded drain until [DONE]. Only after a valid
                     # terminal marker can a malformed event be a job-local error.
                     invalid=True;return False
-                if not cancelled():emit(as_json(obj).decode("utf-8"))
+                try:normalized=as_json(obj)
+                except (ValueError,TypeError,UnicodeError,RecursionError):invalid=True;invalid_reason="Invalid normalized SSE chunk";return False
+                if len(normalized)>MAX_SSE_EVENT:
+                    invalid=True;invalid_reason="Normalized SSE event exceeds size limit";return False
+                if not cancelled():emit(normalized.decode("utf-8"))
                 return False
             while True:
                 if expired.is_set() or time.monotonic()>=deadline:raise PoolError("Local model inference time limit exceeded",504)
@@ -911,6 +1308,9 @@ class Worker:
                     if field_bytes+new_bytes>1024*1024 or len(fields)>=1024:raise PoolError("SSE event exceeds aggregate size limit")
                     field_bytes+=new_bytes;fields.append(field)
             raise PoolError("Streaming connection ended without [DONE]")
+        except Undispatched:
+            # The explicit pre-write classification must survive a deadline.
+            raise
         except Exception as e:
             if expired.is_set() or time.monotonic()>=deadline:raise PoolError("Local model inference time limit exceeded",504) from e
             raise
@@ -941,6 +1341,8 @@ class Remote:
     lock:Any=field(default_factory=threading.Lock)
     local_rpc:Any=None
     ping_pending:bool=False
+    status_revision:int=0
+    drain_caller:str|None=None
 
 @dataclass(frozen=True)
 class CallerGrantStamp:
@@ -950,9 +1352,30 @@ class CallerGrantStamp:
 
 class Coordinator:
     def __init__(self,root:Path,port:int):
+        root=Path(root);private_dir(root)
         self.root=root; self.port=port; self.ui=secrets.token_urlsafe(32);self.lock=threading.RLock();self.stop=threading.Event();self.nodes={};self.projects={};self.project_gates={};self.grant_epochs={};self.callers={};self.caller_epochs={};self.jobs={};self.threads=concurrent.futures.ThreadPoolExecutor(max_workers=64)
         self.path=root/"coordinator.json"
+        self.release_changed=threading.Condition(self.lock)
+        self.removal_path=root/"worker-removals.pending.json"
+        self.pending_removals=set()
         self.config=from_json(read_private(self.path)) if self.path.exists() else {"workers":[],"projects":[],"callers":[]}
+        self.restrictions_path=root/"grant-restrictions.pending.json"
+        self.restrictions={"callers":set(),"projects":set(),"rotations":set()}
+        self.recover_restrictions()
+        # Recover an interrupted restrictive removal before loading any node
+        # or starting the heartbeat. If storage is still unavailable, refuse
+        # startup rather than reintroduce an old saved worker registration.
+        if pending_metadata(self.removal_path):
+            try:
+                pending=from_json(read_private(self.removal_path))
+                if not isinstance(pending,list) or len(pending)>1024:raise ValueError()
+                self.pending_removals={uuidstr(x) for x in pending};sync_parent_directory(self.removal_path)
+                self.config["workers"]=[w for w in self.config["workers"] if w["id"] not in self.pending_removals]
+                self.save();sync_parent_directory(self.path)
+                self.removal_path.unlink();sync_parent_directory(self.removal_path)
+                self.pending_removals.clear()
+            except (OSError,ValueError,TypeError,PoolError,KeyError):
+                raise PoolError("Pending worker removal could not be recovered; coordinator startup refused",503) from None
         reserve=self.config.get("reserved_critical_slots",1)
         if type(reserve)is not int or not 0<=reserve<=32:reserve=1
         self.config["reserved_critical_slots"]=reserve
@@ -974,24 +1397,81 @@ class Coordinator:
         for d in self.config.get("workers",[]): self._load_remote(d)
         if migration:self.save()
         self.wake=threading.Event();self.heartbeat_thread=threading.Thread(target=self.heartbeat_loop,daemon=True);self.heartbeat_thread.start()
-    def save(self):
-        atomic_json(self.path,self.config)
+    def save(self,prospective=None):
+        atomic_json(self.path,self.config if prospective is None else prospective)
+    def flush_restrictions(self):
+        """Commit restrictive state before removing its recovery record."""
+        if not any(self.restrictions.values()):return
+        self.save()
+        sync_parent_directory(self.path)
+        if pending_metadata(self.restrictions_path):
+            self.restrictions_path.unlink()
+            sync_parent_directory(self.restrictions_path)
+        for values in self.restrictions.values():values.clear()
+    def recover_restrictions(self):
+        # Recovery is strictly subtractive. Interrupted rotations also retire
+        # the old token, even if the admin later re-enables that caller.
+        if not pending_metadata(self.restrictions_path):return
+        try:
+            doc=from_json(read_private(self.restrictions_path))
+            if not isinstance(doc,dict) or doc.keys()!=self.restrictions.keys():raise ValueError()
+            for key,items in doc.items():
+                if not isinstance(items,list):raise ValueError()
+                validate=project_name if key=="projects" else uuidstr
+                self.restrictions[key]={validate(x) for x in items}
+            if not any(self.restrictions.values()):raise ValueError()
+            for c in self.config.get("callers",[]):
+                if c["id"] in self.restrictions["rotations"]:
+                    c["token_hash"]=secrets.token_hex(32)
+                    c["enabled"]=False
+                if c["id"] in self.restrictions["callers"]:c["enabled"]=False
+            for p in self.config.get("projects",[]):
+                if p["id"] in self.restrictions["projects"]:p["enabled"]=False
+            self.flush_restrictions()
+        except (OSError,ValueError,TypeError,PoolError,KeyError):
+            raise PoolError("Pending grant restrictions could not be recovered; coordinator startup refused",503) from None
+    def restrict_grant(self,kind,identifier):
+        # Called under the coordinator lock after disabling in memory. Never
+        # journal bearer material. An outage may prevent both writes; report
+        # this explicitly and never undo revocation in the running process.
+        self.restrictions[kind].add(identifier)
+        try:
+            atomic_json(self.restrictions_path,{k:sorted(v) for k,v in self.restrictions.items()})
+            sync_parent_directory(self.restrictions_path)
+        except (OSError,ValueError,TypeError,PoolError):
+            pass  # still attempt to persist the restrictive config directly
+        try:self.flush_restrictions()
+        except (OSError,ValueError,TypeError,PoolError):
+            detail="saved permissions may be older" if kind=="projects" else "saved credentials may be older"
+            raise PoolError("Restriction applied in memory; "+detail+". Resolve storage before restart.",503) from None
+    def prepare_enable(self):
+        try:self.flush_restrictions()
+        except (OSError,ValueError,TypeError,PoolError):
+            raise PoolError("Cannot enable while prior restrictions are unresolved",503) from None
+    def save_addition(self,key,record):
+        # Existing records are referenced by the in-memory lookup maps. Keep
+        # these identities while persisting the prospective list first.
+        prospective=dict(self.config);prospective[key]=[*self.config[key],record]
+        try:atomic_json(self.path,prospective)
+        except (OSError,ValueError,TypeError):raise PoolError("Registration not saved; no new permission was published",503) from None
+        self.config=prospective
     def _load_remote(self,d):
+        n=self._prepare_remote(d);self.nodes[n.id]=n
+    def _prepare_remote(self,d):
         if type(d.get("port")) is not int or not 1<=d["port"]<=65535:raise PoolError("Invalid stored worker port")
         if d.get("local") is True:
             def local_rpc(payload):
                 config=from_json(read_private(self.root.parent/"worker"/"worker.json"))
                 return request_loopback(d["port"],"/rpc",config["secret"],payload)
             n=Remote(d["id"],d["label"],"127.0.0.1",d["port"],"local","","","local only",d["projects"],local_rpc=local_rpc)
-            self.nodes[n.id]=n
-            return
+            return n
         key,fp=ssh_key(d["host_key"])
         host=valid_ip(d["host"])
         node=Remote(d["id"],d["label"],host,d["port"],d["username"],d["identity"],key,fp,d["projects"])
         kh=self.root/"known_hosts"/(uuidstr(node.id)+".txt");private_dir(self.root);private_dir(kh.parent)
         target=node.host if node.port==22 else "["+node.host+"]:"+str(node.port)
         atomic_bytes(kh,(target+" "+key+"\n").encode("ascii"))
-        node.known_hosts=kh; self.nodes[node.id]=node
+        node.known_hosts=kh;return node
     def add_project(self,d):
         name=project_name(d.get("id"))
         scope=require_text(d.get("scope"),"approved local project folder/scope",1024)
@@ -999,7 +1479,8 @@ class Coordinator:
         with self.lock:
             if name in self.projects:raise PoolError("Project already exists",409)
             p={"id":name,"scope":scope,"enabled":True}
-            self.projects[name]=p;self.project_gates[name]=threading.Lock();self.grant_epochs[name]=0;self.config["projects"].append(p);self.save()
+            self.save_addition("projects",p)
+            self.projects[name]=p;self.project_gates[name]=threading.Lock();self.grant_epochs[name]=0
             return p.copy()
     @staticmethod
     def caller_public(c):
@@ -1016,7 +1497,8 @@ class Coordinator:
             if any(c["name"]==name and c["project"]==project for c in self.callers.values()):raise PoolError("A caller grant already exists for this person/project; rotate that key",409)
             token=secrets.token_urlsafe(32)
             c={"id":str(uuid.uuid4()),"name":name,"project":project,"lanes":lanes,"enabled":True,"max_jobs":max_jobs,"token_hash":hashlib.sha256(token.encode("ascii")).hexdigest()}
-            self.callers[c["id"]]=c;self.caller_epochs[c["id"]]=0;self.config["callers"].append(c);self.save()
+            self.save_addition("callers",c)
+            self.callers[c["id"]]=c;self.caller_epochs[c["id"]]=0
             return {**self.caller_public(c),"token":token}
     def change_caller(self,d,rotate=False):
         cid=uuidstr(d.get("id"))
@@ -1027,7 +1509,20 @@ class Coordinator:
             gate=self.project_gates[c["project"]]
         with gate:
             with self.lock:
-                token=None;old_enabled=c["enabled"]
+                token=None
+                if not rotate:
+                    if type(d.get("enabled"))is not bool:raise PoolError("Specify caller enabled/disabled")
+                    if d["enabled"] is True:
+                        if c["enabled"] is True:return self.caller_public(c)
+                        self.prepare_enable()
+                        # Enabling expands authority. Do not invalidate any
+                        # stamp or cancel work until the prospective save succeeds.
+                        updated=dict(c,enabled=True);prospective=dict(self.config)
+                        prospective["callers"]=[updated if x["id"]==cid else x for x in self.config["callers"]]
+                        try:self.save(prospective)
+                        except (OSError,ValueError,TypeError):raise PoolError("Caller enable not saved; prior enabled state preserved",503) from None
+                        c["enabled"]=True;self.caller_epochs[cid]+=1
+                        return self.caller_public(c)
                 if rotate:
                     token=secrets.token_urlsafe(32);c["token_hash"]=hashlib.sha256(token.encode("ascii")).hexdigest()
                 else:
@@ -1038,12 +1533,7 @@ class Coordinator:
                 self.caller_epochs[cid]+=1
                 for j in self.jobs.values():
                     if j.get("caller_id")==cid and j["state"] not in TERMINAL:j["cancel"]=True
-                try:self.save()
-                except (OSError,ValueError,TypeError):
-                    if not rotate and d.get("enabled") is True:
-                        c["enabled"]=old_enabled
-                        raise PoolError("Caller enable not saved; prior enabled state preserved",503) from None
-                    raise PoolError("Caller revocation or rotation applied in this running coordinator only; saved credentials may be older. Resolve storage before restart.",503) from None
+                self.restrict_grant("rotations" if rotate else "callers",cid)
                 result=self.caller_public(c)
                 if token:result["token"]=token
                 return result
@@ -1057,18 +1547,21 @@ class Coordinator:
         # marks that job cancelled. No dispatch can begin after disable returns.
         with gate:
             with self.lock:
-                p=self.projects[name];enabled=d.get("enabled") is True;old_enabled=p["enabled"]
-                if p["enabled"]!=enabled:self.grant_epochs[name]+=1
-                p["enabled"]=enabled
-                if not enabled:
-                    for j in self.jobs.values():
-                        if j["project"]==name and j["state"] not in TERMINAL:j["cancel"]=True
-                try:self.save()
-                except (OSError,ValueError,TypeError):
-                    if enabled:
-                        p["enabled"]=old_enabled
-                        raise PoolError("Project enable not saved; prior enabled state preserved",503) from None
-                    raise PoolError("Project revocation applied in this running coordinator only; saved permissions may be older. Resolve storage before restart.",503) from None
+                p=self.projects[name];enabled=d.get("enabled") is True
+                if enabled:
+                    if p["enabled"] is True:return {"ok":True}
+                    self.prepare_enable()
+                    updated=dict(p,enabled=True);prospective=dict(self.config)
+                    prospective["projects"]=[updated if x["id"]==name else x for x in self.config["projects"]]
+                    try:self.save(prospective)
+                    except (OSError,ValueError,TypeError):raise PoolError("Project enable not saved; prior enabled state preserved",503) from None
+                    p["enabled"]=True;self.grant_epochs[name]+=1
+                    return {"ok":True}
+                if p["enabled"] is True:self.grant_epochs[name]+=1
+                p["enabled"]=False
+                for j in self.jobs.values():
+                    if j["project"]==name and j["state"] not in TERMINAL:j["cancel"]=True
+                self.restrict_grant("projects",name)
                 return {"ok":True}
     def check_grant(self,project,epoch=None,lane=None):
         p=self.projects.get(project)
@@ -1092,7 +1585,7 @@ class Coordinator:
             cfg=self.root.parent/"worker"/"worker.json"
             if not cfg.is_file():raise PoolError("Start the local worker application first")
             record={"id":str(uuid.uuid4()),"label":"This PC","port":port,"projects":projects,"local":True}
-            self._load_remote(record);self.config["workers"].append(record);self.save();self.wake.set();return {"id":record["id"]}
+            node=self._prepare_remote(record);self.save_addition("workers",record);self.nodes[node.id]=node;self.wake.set();return {"id":record["id"]}
     def add_remote(self,d):
         if d.get("owner_confirmed") is not True:raise PoolError("Confirm the worker owner consent and host fingerprint")
         label=require_text(d.get("label"),"worker label",64); host=valid_ip(d.get("host"))
@@ -1122,7 +1615,7 @@ class Coordinator:
             if any(n.host==host and n.port==port and n.username==username for n in self.nodes.values()):raise PoolError("SSH worker already registered")
             if len(self.nodes)>=32:raise PoolError("At most 32 workers")
             record={"id":str(uuid.uuid4()),"label":label,"host":host,"port":port,"username":username,"identity":identity,"host_key":key,"projects":projects}
-            self._load_remote(record);self.config["workers"].append(record);self.save();self.wake.set()
+            node=self._prepare_remote(record);self.save_addition("workers",record);self.nodes[node.id]=node;self.wake.set()
             if "enrollment" in d:self.enrollment_nonces[d["enrollment"]["nonce"]]=d["enrollment"]["expires"]
             return {"id":record["id"],"fingerprint":fp}
     def remove_remote(self,d):
@@ -1130,7 +1623,26 @@ class Coordinator:
             n=self.nodes.get(uuidstr(d.get("id")))
             if not n:raise PoolError("Unknown worker",404)
             if n.reserved:raise PoolError("Cancel outstanding job first",409)
-            del self.nodes[n.id];self.config["workers"]=[w for w in self.config["workers"] if w["id"]!=n.id];self.save()
+            # Persist a metadata-only recovery intent before the restrictive
+            # mutation. Even if config persistence fails, the active coordinator
+            # stops routing here and the next startup applies the intent first.
+            pending=self.pending_removals|{n.id};intent_saved=False
+            try:atomic_json(self.removal_path,sorted(pending));sync_parent_directory(self.removal_path);intent_saved=True
+            except (OSError,ValueError,TypeError):pass
+            self.pending_removals=pending
+            del self.nodes[n.id];self.config["workers"]=[w for w in self.config["workers"] if w["id"]!=n.id]
+            try:self.save();sync_parent_directory(self.path)
+            except (OSError,ValueError,TypeError):
+                detail="; startup will recover the removal before serving" if intent_saved else "; neither save succeeded for this worker; restart may restore its older registration (earlier saved removal intents are independent)"
+                raise PoolError("Worker removed from this running coordinator only"+detail,503) from None
+            # A saved main config already excludes all pending IDs. Leaving a
+            # stale intent is safe and startup will replay it idempotently.
+            try:
+                if pending_metadata(self.removal_path):
+                    if not intent_saved:raise PoolError("Removal intent durability unverified")
+                    self.removal_path.unlink();sync_parent_directory(self.removal_path)
+            except (OSError,PoolError):raise PoolError("Worker removal saved in config; recovery-marker durability or cleanup uncertain",503) from None
+            self.pending_removals.clear()
             return {"ok":True}
     def ssh_argv(self,n):
         # Fixed OS-supplied path instead of PATH lookup. Platform signature
@@ -1192,11 +1704,20 @@ class Coordinator:
             clean[k]=x
         return clean
     def ping(self,n):
+        with self.lock:
+            n.status_revision+=1
+            revision=n.status_revision
         try:
             state=self.validate_health(self.rpc(n,{"op":"status"}))
-            with self.lock:n.last=time.monotonic();n.health=state;n.error=""
+            with self.lock:
+                if revision!=n.status_revision:return
+                n.last=time.monotonic();n.health=state;n.error=""
+                if state["state"]=="online" and state["accepting"]:
+                    n.drain_caller=None
+                    self.release_changed.notify_all()
         except Exception as e:
-            with self.lock:n.error=str(e)[:160];n.last=0;n.health={}
+            with self.lock:
+                if revision==n.status_revision:n.error=str(e)[:160];n.last=0;n.health={}
         finally:
             with self.lock:n.ping_pending=False
     def prune_jobs_locked(self):
@@ -1209,12 +1730,16 @@ class Coordinator:
         remaining=sorted((j for j in self.jobs.values() if j["state"] in TERMINAL),key=lambda j:j.get("finished",j["created"]),reverse=True)
         for j in remaining[256:]:self.jobs.pop(j["id"],None)
     def set_policy(self,d):
-        reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"]);interactive=d.get("interactive_admission_slots",self.config["interactive_admission_slots"])
-        if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0–16 jobs")
-        if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0–32 slots")
-        if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0–16")
         with self.lock:
-            self.config["reserved_critical_slots"]=reserve;self.config["critical_admission_slots"]=headroom;self.config["interactive_admission_slots"]=interactive;self.save();return {"ok":True,"reserved_critical_slots":reserve,"critical_admission_slots":headroom,"interactive_admission_slots":interactive}
+            reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"]);interactive=d.get("interactive_admission_slots",self.config["interactive_admission_slots"])
+            if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0–16 jobs")
+            if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0–32 slots")
+            if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0–16")
+            prospective=dict(self.config,reserved_critical_slots=reserve,critical_admission_slots=headroom,interactive_admission_slots=interactive)
+            try:self.save(prospective)
+            except (OSError,ValueError,TypeError):raise PoolError("Scheduling policy not saved; prior policy preserved",503) from None
+            self.config=prospective
+            return {"ok":True,"reserved_critical_slots":reserve,"critical_admission_slots":headroom,"interactive_admission_slots":interactive}
     def heartbeat_loop(self):
         while not self.stop.is_set():
             with self.lock:
@@ -1332,6 +1857,7 @@ class Coordinator:
                         if busy is n or not old or not self.suitable(busy,project,r) or old["state"]!="running":continue
                         eta=old.get("predicted_done",0)-now
                         if 0<eta<=2 and eta+self.estimate(busy,r)<ready*.8:return None
+            n.status_revision+=1
             n.reserved=jid;current["requirements"]["reserved_capability_epoch"]=n.health.get("capability_epoch");current["expected_seconds"]=round(self.estimate(n,r),3);current["predicted_done"]=time.monotonic()+current["expected_seconds"]
             return n
     def cancel(self,jid,grant_epoch=None):
@@ -1374,7 +1900,7 @@ class Coordinator:
             jobs=[{k:v for k,v in j.items() if k not in {"cancel","requirements","caller_id"}} for j in self.jobs.values() if j.get("caller_id")==epoch.caller_id and j["project"]==project]
             jobs=[j for j in jobs if j["state"] not in TERMINAL]+[j for j in jobs if j["state"] in TERMINAL][-100:]
             return {"counts":{"total":len(rows),**counts},"models":self.models(project,epoch),"jobs":jobs,"lanes":self.callers[epoch.caller_id]["lanes"],"max_jobs":self.callers[epoch.caller_id]["max_jobs"]}
-    def run_job(self,project,request,on_events=None,wait_timeout=1950,grant_epoch=None,on_admitted=None):
+    def run_job(self,project,request,on_events=None,wait_timeout=1950,grant_epoch=None,on_admitted=None,on_final=None,on_error=None):
         request=dict(validate_request(request));session=request.pop("pool_session_id",None);jid=str(uuid.uuid4())
         j={"id":jid,"project":project,"state":"queued","created":time.monotonic(),"cancel":False,"error":"","lane":lane_for(request["model"]),"requirements":self.requirements(request),"caller_id":grant_epoch.caller_id if isinstance(grant_epoch,CallerGrantStamp) else None}
         with self.lock:
@@ -1386,6 +1912,20 @@ class Coordinator:
             if session is not None and isinstance(epoch,CallerGrantStamp):
                 affinity_key=hashlib.sha256(self.affinity_salt+as_json([project,epoch.project_epoch,epoch.caller_id,epoch.caller_epoch,model_slug(request["model"]),session])).digest()
             j["requirements"]["affinity_key"]=affinity_key
+            if isinstance(epoch,CallerGrantStamp):
+                # Clients may immediately submit their next request upon
+                # reading the last byte. Let a pending local release check
+                # settle, without waiting on a running job or holding locks.
+                def awaiting_local_release():
+                    for node in self.nodes.values():
+                        if node.local_rpc is None:continue
+                        if node.drain_caller==epoch.caller_id:return True
+                        previous=self.jobs.get(node.reserved,{})
+                        if previous.get("caller_id")==epoch.caller_id and previous.get("worker_completed"):return True
+                    return False
+                if awaiting_local_release():
+                    self.release_changed.wait_for(lambda:not awaiting_local_release(),timeout=min(.75,max(0,wait_timeout)))
+                    self.check_grant(project,epoch,j["lane"])
             self.prune_jobs_locked()
             active=[x for x in self.jobs.values() if x["state"] not in TERMINAL]
             if len(active)>=64:raise PoolError("Queue is full",429)
@@ -1393,24 +1933,37 @@ class Coordinator:
                 raise PoolError("Non-critical admission full; critical headroom reserved",429)
             if j["lane"]=="bulk" and sum(x["lane"]=="bulk" for x in active)>=64-self.config["critical_admission_slots"]-self.config["interactive_admission_slots"]:
                 raise PoolError("Bulk admission full; interactive and critical headroom reserved",429)
-            if isinstance(epoch,CallerGrantStamp) and sum(x.get("caller_id")==epoch.caller_id for x in active)>=self.callers[epoch.caller_id]["max_jobs"]:
-                raise PoolError("Individual caller active/queued job limit reached",429)
+            if isinstance(epoch,CallerGrantStamp):
+                occupied=sum(x.get("caller_id")==epoch.caller_id for x in active)
+                occupied+=sum(n.drain_caller==epoch.caller_id for n in self.nodes.values())
+                occupied+=sum(x.get("caller_id")==epoch.caller_id and x["state"] in TERMINAL
+                              for n in self.nodes.values() if (x:=self.jobs.get(n.reserved)))
+                if occupied>=self.callers[epoch.caller_id]["max_jobs"]:
+                    raise PoolError("Individual caller active/queued or awaiting worker release limit reached",429)
             self.jobs[jid]=j
-        n=None; accepted=False; uncertain=False; terminal_success=False; started=time.monotonic();cursor=0
+        n=None; accepted=False; uncertain=False; terminal_success=False; worker_terminal=False; started=time.monotonic();cursor=0;stream_bytes=0;stream_events=0
+        def cancelled():
+            with self.lock:return j["cancel"]
+        def deliver(callback,*args):
+            try:callback(*args)
+            except OSError:
+                with self.lock:j["delivery_aborted"]=True
+                raise
         try:
-            if on_admitted:on_admitted(jid)
+            if on_admitted:deliver(on_admitted,jid)
             while n is None:
-                if j["cancel"]:raise PoolError("Cancelled",409)
+                if cancelled():raise PoolError("Cancelled",409)
                 if time.monotonic()-started>min(30,wait_timeout):raise PoolError("No eligible worker accepted the job",503)
                 n=self.allocate(project,jid,request,epoch)
                 if n is None:
-                    if on_events:on_events([])
+                    if on_events:deliver(on_events,[])
                     time.sleep(.25)
                 else:
                     with gate:
                         with self.lock:
                             self.check_grant(project,epoch,j["lane"])
                             if j["cancel"]:raise PoolError("Cancelled",409)
+                            if time.monotonic()-started>=wait_timeout:raise PoolError("Dispatch deadline elapsed",504)
                             j["state"]="dispatching"
                         try:
                             resp=self.rpc(n,{"op":"submit","protocol_version":VERSION,"capability_epoch":j["requirements"]["reserved_capability_epoch"],"id":jid,"project":project,"request":request,"principal":principal})
@@ -1420,7 +1973,7 @@ class Coordinator:
                             raise PoolError("Worker disconnected during submission; no automatic retry",503)
                         if isinstance(resp,dict) and set(resp)=={"accepted","reason"} and resp["accepted"] is False and isinstance(resp["reason"],str) and 0<len(resp["reason"])<=200:
                             with self.lock:
-                                n.reserved=None;n.last=0;j["state"]="queued"
+                                n.status_revision+=1;n.reserved=None;n.last=0;j["state"]="queued"
                             n=None;continue
                         if not isinstance(resp,dict) or set(resp)!={"accepted","state","id"} or resp["accepted"] is not True or resp["id"]!=jid or not isinstance(resp["state"],str) or resp["state"] not in {"approval","running","cancelling"}|TERMINAL:
                             uncertain=True
@@ -1429,9 +1982,8 @@ class Coordinator:
                         with self.lock:j["state"]=resp["state"] if resp["state"] not in TERMINAL else "running"
             poll_failures=0;idle_delay=.2;idle_count=0
             while True:
-                if j["cancel"] or time.monotonic()-started>wait_timeout:
-                    try:self.rpc(n,{"op":"cancel","id":jid})
-                    except Exception: pass
+                if cancelled() or time.monotonic()-started>wait_timeout:
+                    # The exception path owns the single cancellation RPC.
                     raise PoolError("Cancelled or timed out; worker may finish its current local request",409)
                 try:
                     p=self.rpc(n,{"op":"poll","id":jid,"offset":cursor})
@@ -1444,7 +1996,7 @@ class Coordinator:
                     with self.lock:
                         self.check_grant(project,epoch,j["lane"])
                         if j["cancel"]:raise PoolError("Cancelled",409)
-                    if on_events:on_events([])
+                    if on_events:deliver(on_events,[])
                     time.sleep(min(.25*2**(poll_failures-1),max(0,wait_timeout-(time.monotonic()-started))))
                     continue
                 poll_failures=0
@@ -1452,36 +2004,64 @@ class Coordinator:
                 state=p.get("state")
                 if state=="unknown":raise PoolError("Worker no longer knows this job",502)
                 if not isinstance(state,str) or state not in {"approval","running","cancelling"}|TERMINAL or type(p.get("more"))is not bool or not isinstance(p.get("error"),str):raise PoolError("Invalid worker poll state",502)
-                events=sanitize_events(p.get("events",[]))
+                events=sanitize_events(p.get("events",[]));stream_bytes+=sum(len(ev.encode("utf-8")) for ev in events);stream_events+=len(events)
+                if stream_bytes>MAX_RESULT or stream_events>MAX_EVENTS:raise PoolError("Cumulative normalized worker SSE exceeds size or count limit",502)
                 if type(p.get("next_offset"))is not int or p["next_offset"]!=cursor+len(events) or (p["more"] and not events):raise PoolError("Invalid worker stream cursor",502)
-                if state=="done" and p.get("result") is not None and (not isinstance(p["result"],dict) or not isinstance(p["result"].get("choices"),list) or any(not isinstance(x,dict) for x in p["result"]["choices"])):raise PoolError("Invalid worker result",502)
+                # A structurally valid terminal page is a remote assertion,
+                # even if the final result is not yet available or delivered.
+                if worker_terminal and state!=j["worker_terminal_state"]:
+                    raise PoolError("Worker terminal state changed during pagination",502)
+                result=p.get("result")
+                if result is not None:
+                    if state!="done" or p["more"] or not isinstance(result,dict) or not isinstance(result.get("choices"),list) or any(not isinstance(x,dict) for x in result["choices"]):raise PoolError("Invalid worker result",502)
+                    try:result_bytes=len(as_json(result))
+                    except (ValueError,TypeError,UnicodeError,RecursionError):raise PoolError("Invalid worker result encoding",502) from None
+                    if stream_bytes+result_bytes>MAX_RESULT:raise PoolError("Combined normalized worker stream/result exceeds size limit",502)
+                if state=="done" and not p["more"] and not request.get("stream") and result is None:raise PoolError("No model result",502)
                 cursor=p["next_offset"]
                 with self.lock:
+                    if state in TERMINAL:
+                        worker_terminal=True
+                        j["worker_terminal_state"]=state
+                    if state=="done" and not terminal_success:
+                        terminal_success=True;j["worker_completed"]=True;n.completed+=1
                     self.check_grant(project,epoch,j["lane"])
                     if j["cancel"]:raise PoolError("Cancelled",409)
+                    if time.monotonic()-started>=wait_timeout:raise PoolError("Delivery deadline elapsed",504)
                     # Preserve admission while the final buffered chunks are still being sent.
                     n.last=time.monotonic()
                     if state=="running" and j.get("inference_seen") is not True:
                         j["inference_seen"]=True;j["predicted_done"]=n.last+j.get("expected_seconds",0)
-                    j["state"]=state if state not in TERMINAL or not p["more"] else "running"
+                    # A done response is not published as final until buffered
+                    # delivery and the final cancellation/grant check complete.
+                    j["state"]="running" if state in TERMINAL else state
                     if p["error"]:j["error"]=p["error"][:200]
                 if on_events:
-                    if not events:on_events([])
+                    if not events:deliver(on_events,[])
                     for event in events:
                         with gate:
                             with self.lock:
                                 self.check_grant(project,epoch,j["lane"])
                                 if j["cancel"]:raise PoolError("Cancelled",409)
-                            on_events([event])
+                                if time.monotonic()-started>=wait_timeout:raise PoolError("Delivery deadline elapsed",504)
+                            deliver(on_events,[event])
                 if p.get("more"):continue
                 if state=="done":
-                    with self.lock:
-                        self.check_grant(project,epoch,j["lane"])
-                        n.completed+=1
-                        if affinity_key is not None and not j["cancel"]:
-                            self.affinity[affinity_key]=(n.id,time.monotonic()+180);self.affinity.move_to_end(affinity_key)
-                            while len(self.affinity)>1024:self.affinity.popitem(last=False)
-                    terminal_success=True
+                    # Local cancellation and caller/project revoke ACK share
+                    # this gate with the actual final gateway write. A remote
+                    # host revoke is not a coordinator egress acknowledgement.
+                    with gate:
+                        with self.lock:
+                            self.check_grant(project,epoch,j["lane"])
+                            if j["cancel"]:raise PoolError("Cancelled",409)
+                            if time.monotonic()-started>=wait_timeout:raise PoolError("Delivery deadline elapsed",504)
+                        if on_final:deliver(on_final,p.get("result"),jid)
+                        with self.lock:
+                            j["state"]="done"
+                            if on_final:j["gateway_write_finished"]=True # not a client receipt
+                            if affinity_key is not None:
+                                self.affinity[affinity_key]=(n.id,time.monotonic()+180);self.affinity.move_to_end(affinity_key)
+                                while len(self.affinity)>1024:self.affinity.popitem(last=False)
                     return p.get("result"),jid
                 if state in TERMINAL:raise PoolError(p.get("error") or "Worker did not complete the task",409)
                 if events:idle_count=0;idle_delay=.12
@@ -1494,27 +2074,45 @@ class Coordinator:
                     else:idle_delay=min(.8,idle_delay*1.5)
                 time.sleep(min(idle_delay,max(0,wait_timeout-(time.monotonic()-started))))
         except Exception as e:
-            if n and (accepted or uncertain):
+            if n and (accepted or uncertain) and (not worker_terminal or cancelled()):
                 try:self.rpc(n,{"op":"cancel","id":jid})
                 except Exception:pass
-            with self.lock:j["state"]="cancelled" if j["cancel"] else "failed";j["error"]=str(e)[:200]
+            # Do not publish a terminal failure before its still-authorized
+            # streaming error write. An accepted cancellation must win this
+            # same local output gate, including buffered failed poll pages.
+            with gate:
+                with self.lock:
+                    allowed=not j["cancel"] and not j.get("delivery_aborted") and not j.get("gateway_write_finished")
+                    if allowed:
+                        try:self.check_grant(project,epoch,j["lane"])
+                        except PoolError:allowed=False
+                if allowed and on_error:
+                    try:deliver(on_error,e,jid)
+                    except Exception:pass # no retry or misleading receipt
+                with self.lock:j["state"]="cancelled" if j["cancel"] else "failed";j["error"]=str(e)[:200]
             raise
         finally:
             with self.lock:
                 if j["state"] in TERMINAL:j["finished"]=time.monotonic()
                 self.prune_jobs_locked()
             if n:
-                # Status is re-read before scheduling again, including unknown
-                # submission, disconnect, and cancellation. No double-assignment.
+                # Status is re-read before scheduling again. This checks logical
+                # worker availability, not physical backend drain; durable
+                # uncertainty/quota retention requires a separate verified adapter.
                 with self.lock:
+                    # Invalidate status reads that started before release. A
+                    # trusted host must explicitly advertise availability again
+                    # before an uncertain dispatch frees this caller's slot.
+                    n.status_revision+=1
+                    if accepted or uncertain:n.drain_caller=j["caller_id"]
                     n.reserved=None
-                    if terminal_success and n.health:
+                    if worker_terminal and n.health:
                         # Keep inventory visible, but not schedulable until a
                         # fresh status confirms the host is actually available.
                         n.health=dict(n.health,state="busy")
                     else:n.last=0;n.health={}
                 self.wake.set()
-                if terminal_success and n.local_rpc is not None:self.ping(n)
+                if n.local_rpc is not None and (accepted or uncertain):self.ping(n)
 
     def close(self):
         self.stop.set();self.wake.set()
@@ -1611,6 +2209,24 @@ class Handler(BaseHTTPRequestHandler):
         finally:self.stop_request_timer();self.connection.settimeout(60)
         if len(raw)!=n:raise PoolError("Incomplete request")
         return from_json(raw)
+    def bounded_write(self,writer,seconds=5.0):
+        # Wall-clock watchdog on an owned duplicate, not just a socket
+        # inactivity timeout. No broad/global state lock is added here.
+        sock=self.connection.dup();expired=threading.Event();deadline=time.monotonic()+seconds
+        def abort():
+            expired.set()
+            try:sock.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+        timer=threading.Timer(seconds,abort);timer.daemon=True
+        try:
+            self.connection.settimeout(seconds);timer.start()
+            if expired.is_set() or time.monotonic()>=deadline:raise TimeoutError("Bounded gateway write deadline exceeded before write")
+            writer()
+            if expired.is_set() or time.monotonic()>=deadline:raise TimeoutError("Bounded gateway write deadline exceeded")
+        finally:
+            timer.cancel()
+            if timer.ident is not None:timer.join(timeout=1)
+            sock.close()
     def respond(self,obj,status=200):
         self.send_bytes(as_json(obj),"application/json; charset=utf-8",status)
     def send_bytes(self,raw,kind,status=200):
@@ -1667,7 +2283,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.stop_request_timer();self.connection.settimeout(5)
         app=self.server.app;mode=self.server.mode;path=urllib.parse.urlsplit(self.path).path
-        streaming=False
+        streaming=False;stream_job_id=None;nonstream_job_id=None
         try:
             if not self.headers_valid() or not self.allowed_host() or not self.origin_ok():raise PoolError("Invalid loopback host, origin or duplicate headers",403)
             if not re.fullmatch(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',self.headers.get("Content-Type","").strip(),re.I):raise PoolError("JSON content type required",415)
@@ -1684,27 +2300,49 @@ class Handler(BaseHTTPRequestHandler):
                 d=validate_request(d)
                 with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
                 if not d.get("stream"):
-                    result,_=app.run_job(project,d,grant_epoch=epoch)
-                    if result is None:raise PoolError("No model result",502)
-                    with app.project_gates[project]:
-                        with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
-                        self.connection.settimeout(5);self.respond(result)
+                    def send_final(result,jid):
+                        if result is None:raise PoolError("No model result",502)
+                        self.bounded_write(lambda:self.respond(result))
+                    def admitted_nonstream(jid):
+                        nonlocal nonstream_job_id
+                        nonstream_job_id=jid
+                    def send_failure(error,jid):self.bounded_write(lambda:self.error_response(error,mode))
+                    app.run_job(project,d,grant_epoch=epoch,on_admitted=admitted_nonstream,on_final=send_final,on_error=send_failure)
                     return
                 def admitted(jid):
-                    nonlocal streaming
-                    self.connection.settimeout(5);streaming=True;self.send_response(200);self.send_header("Content-Type","text/event-stream; charset=utf-8");self.send_header("X-Accel-Buffering","no");self.send_header("X-QwenPool-Job-ID",jid);self.send_header("Connection","close");self.end_headers();self.close_connection=True
+                    nonlocal streaming,stream_job_id
+                    stream_job_id=jid
+                    with app.project_gates[project]:
+                        with app.lock:
+                            app.check_grant(project,epoch,lane_for(d["model"]))
+                            if app.jobs[jid]["cancel"]:raise PoolError("Cancelled",409)
+                        def headers():
+                            self.send_response(200);self.send_header("Content-Type","text/event-stream; charset=utf-8");self.send_header("X-Accel-Buffering","no");self.send_header("X-QwenPool-Job-ID",jid);self.send_header("Connection","close");self.end_headers()
+                        streaming=True;self.close_connection=True;self.bounded_write(headers)
                     send_events([])
                 last=[0.0]
                 def send_events(events):
                     if events:
-                        for ev in events:self.wfile.write(b"data: "+ev.encode()+b"\n\n")
-                        self.wfile.flush();last[0]=time.monotonic()
+                        def write_events():
+                            for ev in events:self.wfile.write(b"data: "+ev.encode()+b"\n\n")
+                            self.wfile.flush()
+                        self.bounded_write(write_events);last[0]=time.monotonic()
                     elif time.monotonic()-last[0]>2:
-                        self.wfile.write(b": waiting\n\n");self.wfile.flush();last[0]=time.monotonic()
-                app.run_job(project,d,on_events=send_events,grant_epoch=epoch,on_admitted=admitted)
-                with app.project_gates[project]:
-                    with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
-                    self.wfile.write(b"data: [DONE]\n\n");self.wfile.flush()
+                        with app.project_gates[project]:
+                            with app.lock:
+                                app.check_grant(project,epoch,lane_for(d["model"]))
+                                if stream_job_id is None or app.jobs[stream_job_id]["cancel"]:raise PoolError("Cancelled",409)
+                            def waiting():self.wfile.write(b": waiting\n\n");self.wfile.flush()
+                            self.bounded_write(waiting);last[0]=time.monotonic()
+                def send_final(result,jid):
+                    def final():self.wfile.write(b"data: [DONE]\n\n");self.wfile.flush()
+                    self.bounded_write(final)
+                def send_error(error,jid):
+                    if not streaming:return
+                    msg=str(error)[:200] if isinstance(error,PoolError) else "Internal streaming failure"
+                    def failed():self.wfile.write(b"data: "+as_json({"error":{"message":msg,"type":"server_error"}})+b"\n\ndata: [DONE]\n\n");self.wfile.flush()
+                    self.bounded_write(failed)
+                app.run_job(project,d,on_events=send_events,grant_epoch=epoch,on_admitted=admitted,on_final=send_final,on_error=send_error)
                 return
             if mode=="worker" and path=="/rpc":
                 tok=self.headers.get("X-Worker-Secret","")
@@ -1713,24 +2351,25 @@ class Handler(BaseHTTPRequestHandler):
                 # Linearize owned output emission against host revocation.
                 # A poll already transmitted before revocation cannot be recalled.
                 if isinstance(rpc_data,dict) and rpc_data.get("op")=="poll":
-                    with app.lock:
-                        self.connection.settimeout(5);self.respond(app.rpc(rpc_data))
+                    if not app.poll_egress_lock.acquire(blocking=False):raise PoolError("Worker poll egress busy",503)
+                    try:
+                        response=app.rpc(rpc_data);self.bounded_write(lambda:self.respond(response))
+                    finally:app.poll_egress_lock.release()
                 else:self.respond(app.rpc(rpc_data))
                 return
             self.ui_auth();d=self.read_body()
             if mode=="worker":
-                routes={"/api/audit/clear":app.clear_audit,"/api/host/callers/grant":app.grant_caller,"/api/host/callers/revoke":app.revoke_local_caller,"/api/host/callers/restore":app.restore_local_caller,"/api/host/projects/revoke":app.revoke_local_project,"/api/settings":lambda d:app.update(d,check_revision=True),"/api/pause":lambda _:app.pause(),"/api/revoke":lambda _:app.pause(True),"/api/resume":app.resume,"/api/approve":app.approve,"/api/cancel":lambda _:app.pause()}
+                routes={"/api/audit/clear":app.clear_audit,"/api/host/callers/grant":app.grant_caller,"/api/host/callers/revoke":app.revoke_local_caller,"/api/host/callers/restore":app.restore_local_caller,"/api/host/projects/revoke":app.revoke_local_project,"/api/settings":lambda d:app.update(d,check_revision=True),"/api/pause":lambda _:app.pause(),"/api/revoke":lambda _:app.pause(True),"/api/resume":lambda d:app.resume(d,check_revision=True),"/api/approve":app.approve,"/api/cancel":lambda _:app.pause()}
             else:
                 routes={"/api/callers/add":app.add_caller,"/api/callers/toggle":app.change_caller,"/api/callers/rotate":lambda d:app.change_caller(d,rotate=True),"/api/settings/pool":app.set_policy,"/api/projects/add":app.add_project,"/api/projects/toggle":app.project_toggle,"/api/workers/add":app.add_remote,"/api/workers/local":app.add_local,"/api/workers/remove":app.remove_remote,"/api/cancel":lambda d:app.cancel(d.get("id"))}
             if path not in routes:raise PoolError("Not found",404)
             self.respond(routes[path](d))
         except (BrokenPipeError,ConnectionResetError,TimeoutError): pass
         except Exception as e:
-            if streaming:
-                try:
-                    msg=str(e) if isinstance(e,PoolError) else "Internal streaming failure"
-                    self.wfile.write(b"data: "+as_json({"error":{"message":msg,"type":"server_error"}})+b"\n\ndata: [DONE]\n\n");self.wfile.flush()
-                except (BrokenPipeError,ConnectionResetError):pass
+            if streaming or nonstream_job_id is not None:
+                # run_job owns the sole authorized gated terminal error write.
+                # Never synthesize an extra DONE after cancellation/revocation.
+                self.close_connection=True
             else:self.error_response(e,mode)
 
 def relay(args):
@@ -1771,7 +2410,11 @@ def main(argv=None):
         except KeyboardInterrupt:app.pause()
         finally:server.server_close()
         return 0
-    app=Coordinator(root,args.port)
+    # Two CLI coordinators must never load independent grant snapshots from
+    # one state directory, even when they serve on different loopback ports.
+    state_owner=WorkerStateOwner(root)
+    try:app=Coordinator(root,args.port)
+    except Exception:state_owner.close();raise
     try:gateway=PoolHTTP(args.port,app,"gateway")
     except Exception:app.close();raise
     try:admin=PoolHTTP(args.admin_port,app,"admin")
@@ -1785,7 +2428,7 @@ def main(argv=None):
         with app.lock:
             for j in app.jobs.values():
                 if j["state"] not in TERMINAL:j["cancel"]=True
-    finally:admin.server_close();gateway.shutdown();gateway.server_close();app.close()
+    finally:admin.server_close();gateway.shutdown();gateway.server_close();app.close();state_owner.close()
     return 0
 
 if __name__=="__main__":raise SystemExit(main())

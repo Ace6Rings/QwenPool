@@ -12,6 +12,9 @@ class DemoHandler(BaseHTTPRequestHandler):
     def out(self,code,data,mime="application/json"):
         self.send_response(code);self.send_header("Content-Type",mime);self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
     def do_GET(self):
+        if self.path=="/qwenpool/demo-idle":
+            # This fixture has no inference engine, queue or accelerator.
+            return self.out(200,compact({"fixture":"qwenpool-stateless-v1","nonce":self.headers.get("X-Demo-Nonce")}))
         if self.path!="/v1/models":return self.out(404,b"{}")
         self.out(200,compact({"data":[{"id":"synthetic-demo","object":"model"}],"object":"list"}))
     def do_POST(self):

@@ -24,6 +24,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Synthetic source regressions (no real models or peers)
-        run: python -m unittest -v test_pool test_fleet test_security_013 test_onboarding_014 test_swarm_014 test_os_security_015 test_ui_packaging_015 test_runtime_next test_durable_config_015
+        env:
+          PYTHONUTF8: "1"
+        run: python -B -m unittest discover -v
+      - name: Loopback pilot with disposable state
+        run: python -B -X utf8 pilot.py check
       - name: Source entry point
         run: python entry.py --version

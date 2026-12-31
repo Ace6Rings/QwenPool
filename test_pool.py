@@ -53,15 +53,17 @@ class MockModel(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
 class Suite(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name);self.servers=[];self.coords=[]
+        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name);self.servers=[];self.coords=[];self.workers=[]
     def tearDown(self):
         for c in self.coords:c.close()
         for s in self.servers:s.shutdown();s.server_close()
+        for worker in self.workers:
+            if worker._state_owner:worker._state_owner.close()
         self.temp.cleanup()
     def mock(self):
         s=ThreadingHTTPServer(("127.0.0.1",0),MockModel);s.got=[];self.servers.append(s);threading.Thread(target=s.serve_forever,daemon=True).start();return s
     def worker(self,alias,tps=30,backend=None,*,tools=True,efforts=("off","low","medium","high"),endpoint="http://127.0.0.1:8096/v1"):
-        w=pool.Worker(self.root/alias,0,backend=backend);w.update(worker_config(alias,tps,endpoint=endpoint,tools=tools,efforts=efforts));return w
+        w=pool.Worker(self.root/alias,0,backend=backend);self.workers.append(w);w.update(worker_config(alias,tps,endpoint=endpoint,tools=tools,efforts=efforts));return w
     def coordinator(self,workers):
         c=pool.Coordinator(self.root/"coordinator",0);self.coords.append(c);c.add_project({"id":"fixture","scope":"synthetic only","allow_share":True});p=c.add_caller({"name":"fixture owner","project":"fixture","lanes":["interactive","bulk","critical"],"confirmed":True})
         for label,w in workers:
@@ -119,7 +121,7 @@ class Suite(unittest.TestCase):
         self.online(slow);self.online(fast);c,_=self.coordinator([("A",slow),("B",fast)])
         c.run_job("fixture",request(reasoning_effort="high"));self.assertEqual(got,[("reason","high")])
     def test_http_auth_and_real_model_transport(self):
-        mock=self.mock();w=self.worker("coder",endpoint="http://127.0.0.1:"+str(mock.server_port)+"/v1");self.online(w)
+        mock=self.mock();w=self.worker("coder",backend=pool.Worker.infer,endpoint="http://127.0.0.1:"+str(mock.server_port)+"/v1");self.online(w)
         c,p=self.coordinator([("A",w)]);gw=server(c,"gateway");ad=server(c,"admin");self.servers.extend([gw,ad])
         token=p["token"];port=gw.server_port
         self.assertEqual(call_http(port,"GET","/v1/models")[0],401)
@@ -169,7 +171,7 @@ class Suite(unittest.TestCase):
         h=server(w,"worker");self.servers.append(h);c,p=self.coordinator([])
         with self.assertRaises(pool.PoolError):c.add_local({"projects":["fixture"],"port":h.server_port})
         rid=c.add_local({"projects":["fixture"],"port":h.server_port,"owner_confirmed":True})["id"]
-        n=c.nodes[rid];c.ping(n);self.assertEqual(c.status(n),"online")
+        n=c.nodes[rid];c.ping(n);wait(lambda:c.status(n)=="online",5);self.assertEqual(c.status(n),"online")
         result,_=c.run_job("fixture",request());self.assertEqual(result["choices"][0]["message"]["content"],"local")
     def test_entrypoint_live_servers(self):
         import socket

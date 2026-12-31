@@ -20,7 +20,7 @@ def api(port,method,path,data=None,**kw):
     return json.loads(body)
 def main():
     p=argparse.ArgumentParser();p.add_argument('exe');a=p.parse_args();exe=Path(a.exe).resolve()
-    assert subprocess.check_output([str(exe),'--version'],text=True).strip()=='Qwen Pool 0.1.5'
+    assert subprocess.check_output([str(exe),'--version'],text=True).strip()=='Qwen Pool 0.1.6-rc1'
     with tempfile.TemporaryDirectory(prefix='pool-native-fixture-') as tmp:
         root=Path(tmp); procs=[]; dp,wp,gp,ap=[newport() for _ in range(4)]
         def launch(*args,owner=False):
@@ -37,8 +37,8 @@ def main():
             assert wk.encode() not in call_http(wp,'GET','/')[1]
             assert ck.encode() not in call_http(ap,'GET','/')[1]
             settings={'endpoint':f'http://127.0.0.1:{dp}/v1','model':'synthetic-demo','alias':'demo','projects':['fixture'],'max_tokens':64,'context':8192,'max_seconds':30,'estimated_tps':40,'task_modes':['interactive'],'tools':False,'efforts':['off'],'consent':True,'expected_revision':0}
-            api(wp,'POST','/api/settings',settings,xtoken=wk)
-            api(wp,'POST','/api/resume',{'session':False},xtoken=wk)
+            saved=api(wp,'POST','/api/settings',settings,xtoken=wk)
+            api(wp,'POST','/api/resume',{'session':False,'expected_revision':saved['settings_revision'],'expected_admission_revision':saved['admission_revision']},xtoken=wk)
             api(ap,'POST','/api/projects/add',{'id':'fixture','scope':'synthetic only','allow_share':True},xtoken=ck)
             api(ap,'POST','/api/workers/local',{'port':wp,'projects':['fixture'],'owner_confirmed':True},xtoken=ck)
             caller=api(ap,'POST','/api/callers/add',{'name':'synthetic','project':'fixture','lanes':['interactive'],'max_jobs':2,'confirmed':True},xtoken=ck)

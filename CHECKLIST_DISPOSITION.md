@@ -1,3 +1,10 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
+# QwenPool 0.1.6-rc1 | Historical reference below
+
+**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC1.
+
+---
+
 # Qwen Pool 0.1.5 candidate — scoped checklist disposition
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 

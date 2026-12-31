@@ -43,6 +43,17 @@
     "test_runtime_next.py",
     "test_ui_packaging_015.py",
     "CHECKLIST_DISPOSITION.md",
-    "test_durable_config_015.py"
+    "test_durable_config_015.py",
+    "test_worker_audit_round1.py",
+    "test_coordinator_audit_round1.py",
+    "pilot.py",
+    "test_pilot_runtime.py",
+    "test_pilot_access.py",
+    "test_pilot_ui.py",
+    "START-HERE.cmd",
+    "START-HERE.md",
+    ".gitattributes",
+    "test_pilot_chat.py",
+    "make_pilot.py"
   ]
 }

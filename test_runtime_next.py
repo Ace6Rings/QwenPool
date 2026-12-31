@@ -56,7 +56,7 @@ class RuntimeNext(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    h=ThreadingHTTPServer(("127.0.0.1",0),Model);threading.Thread(target=h.serve_forever,daemon=True).start()
    try:
-    w=pool.Worker(Path(td),0);w.update(worker_config("local",endpoint=f"http://127.0.0.1:{h.server_port}/v1"));fixture_remember(w);w.resume({"session":True,"minutes":1,"approve_all":True})
+    w=pool.Worker(Path(td),0,backend=pool.Worker.infer);w.update(worker_config("local",endpoint=f"http://127.0.0.1:{h.server_port}/v1"));fixture_remember(w);w.resume({"session":True,"minutes":1,"approve_all":True})
     def run(case,stream=False):
      req=request(stream=stream);req["messages"][-1]["content"]=case;jid=str(uuid.uuid4())
      self.assertTrue(test_rpc(w,{"op":"submit","id":jid,"project":"fixture","request":req})["accepted"])
@@ -72,7 +72,7 @@ class RuntimeNext(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    h=ThreadingHTTPServer(("127.0.0.1",0),Model);h.entered=threading.Event();h.release=threading.Event();threading.Thread(target=h.serve_forever,daemon=True).start()
    try:
-    w=pool.Worker(Path(td),0);w.update(worker_config("local",endpoint=f"http://127.0.0.1:{h.server_port}/v1"));fixture_remember(w);w.resume({"session":True,"minutes":1,"approve_all":True})
+    w=pool.Worker(Path(td),0,backend=pool.Worker.infer);w.update(worker_config("local",endpoint=f"http://127.0.0.1:{h.server_port}/v1"));fixture_remember(w);w.resume({"session":True,"minutes":1,"approve_all":True})
     req=request(stream=True);req["messages"][-1]["content"]="cancel_drain";jid=str(uuid.uuid4())
     self.assertTrue(test_rpc(w,{"op":"submit","id":jid,"project":"fixture","request":req})["accepted"])
     self.assertTrue(h.entered.wait(2));test_rpc(w,{"op":"cancel","id":jid})
@@ -124,7 +124,7 @@ class RuntimeNext(unittest.TestCase):
     r=conn.getresponse();self.assertEqual(r.status,200);jid=r.getheader("X-QwenPool-Job-ID");self.assertEqual(str(uuid.UUID(jid)),jid)
     self.assertEqual(call_http(port,"POST","/api/cancel",{"id":jid},token=other["token"])[0],404)
     self.assertEqual(call_http(port,"POST","/api/cancel",{"id":jid},token=g["token"])[0],200)
-    wire=r.read();self.assertIn(b"Cancelled",wire)
+    wire=r.read();self.assertEqual(wire.replace(b": waiting\n\n",b""),b"") # no content after cancellation ACK
    finally:conn.close()
   finally:f.close()
  def test_active_jobs_visible_with_large_terminal_history(self):

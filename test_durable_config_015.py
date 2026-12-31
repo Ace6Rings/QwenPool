@@ -11,7 +11,7 @@ from test_fleet import Fleet
 class DurableConfig015(unittest.TestCase):
  def test_failed_settings_save_preserves_old_config_epoch_and_pauses(self):
   with tempfile.TemporaryDirectory() as td:
-   w=pool.Worker(Path(td),0)
+   w=pool.Worker(Path(td),0,backend=pool.Worker.infer)
    original_cfg=worker_config("old");original_cfg["local_api_key"]="synthetic-old-key";w.update(original_cfg)
    w.resume({"session":True,"minutes":1,"approve_all":True})
    old=copy.deepcopy(w.config);disk=w.config_path.read_bytes();epoch=w.capability_epoch;revision=w.settings_revision
@@ -70,7 +70,7 @@ class DurableConfig015(unittest.TestCase):
     with self.assertRaises(pool.PoolError):w.resume({"session":False})
  def test_failed_grant_and_restore_do_not_expand_permissions(self):
   with tempfile.TemporaryDirectory() as td:
-   w=pool.Worker(Path(td),0);w.update(worker_config("fixture"))
+   w=pool.Worker(Path(td),0,backend=pool.Worker.infer);w.update(worker_config("fixture"))
    cid=str(uuid.uuid4());w.revoke_local_caller({"id":cid,"confirmed":True})
    old=copy.deepcopy(w.config)
    with patch.object(pool,"atomic_json",side_effect=OSError("fixture failure")):

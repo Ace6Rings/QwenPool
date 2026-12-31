@@ -42,7 +42,9 @@ class Security013(unittest.TestCase):
                 self.assertEqual(call_http(port,"GET","/v1/models",token=rotated["token"])[0],200)
                 self.assertEqual(w.status()["state"],"busy")
             finally:f.gates["mixed"].set()
-            status,raw,_=future.result(5);self.assertIn(status,{401,409})
+            try:status,raw,_=future.result(5)
+            except http.client.RemoteDisconnected:pass # revoked after admission, no output permitted
+            else:self.assertIn(status,{401,409})
         self.assertNotIn(rotated["token"],c.path.read_text())
     def test_legacy_shared_token_invalidated_without_migration(self):
         path=self.f.root/"legacy";path.mkdir(mode=0o700)
@@ -159,7 +161,7 @@ class Security013(unittest.TestCase):
         self.assertEqual(call_http(h.server_port,"POST","/api/settings",stale,xtoken=w.ui)[0],409)
         self.assertEqual(w.config["projects"],[])
     def test_idle_audit_pruning_is_persistent_and_bounded(self):
-        f=self.f;w=pool.Worker(f.root/"retention",0);cfg=worker_config("audit-model");cfg.update(audit_count=10,audit_days=1);w.update(cfg)
+        f=self.f;w=pool.Worker(f.root/"retention",0,backend=pool.Worker.infer);cfg=worker_config("audit-model");cfg.update(audit_count=10,audit_days=1);w.update(cfg)
         now=time.time();w.audit=[{"job":str(uuid.uuid4()),"received_at":now-90000,"status":"done"}]+[{"job":str(uuid.uuid4()),"received_at":now,"status":"done"} for _ in range(15)]
         # Simulate retained file crossing its expiration while no incoming calls.
         pool.atomic_json(w.audit_path,w.audit);w.maintenance_interval=.04;h=server(w,"worker");f.servers.append(h)
@@ -187,10 +189,10 @@ class Security013(unittest.TestCase):
             upstream={"runtime-notices/tcl-9.0.5-license.terms":"c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16","runtime-notices/tk-9.0.5-license.terms":"2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198"}
             if name in upstream:self.assertEqual(hashlib.sha256((root/rel).read_bytes()).hexdigest(),upstream[name]);continue
             if rel.suffix==".json":json.loads((root/rel).read_text());continue
-            prefix=(root/rel).read_text()[:500]
+            prefix=(root/rel).read_text(encoding="utf8")[:500]
             self.assertIn("SPDX-License-Identifier: AGPL-3.0-only",prefix,name)
             self.assertIn("Author/Maintainer: Ace6Rings (AI-assisted development)",prefix,name)
-        self.assertEqual(pool.VERSION,"0.1.5")
+        self.assertEqual(pool.VERSION,"0.1.6-rc1")
     def test_caller_signout_reset_and_pending_checkbox_revision_static(self):
         root=Path(pool.__file__).resolve().parent
         caller=(root/"caller.html").read_text();worker=(root/"worker.html").read_text()

@@ -75,8 +75,8 @@ class OSSecurity(unittest.TestCase):
             self.assertTrue(w.audit);w.resume({"session":False});self.assertFalse(w.audit_error)
     def test_audit_unreadable_preserved_until_explicit_clear(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td)/"worker";w=pool.Worker(root,0);pool.atomic_bytes(w.audit_path,b"not json")
-            another=pool.Worker(root,0);self.assertTrue(another.audit_error.startswith("Audit file unreadable"))
+            root=Path(td)/"worker";w=pool.Worker(root,0,backend=pool.Worker.infer);pool.atomic_bytes(w.audit_path,b"not json")
+            another=pool.Worker(root,0,backend=pool.Worker.infer);self.assertTrue(another.audit_error.startswith("Audit file unreadable"))
             another.update(worker_config("fixture"))
             self.assertEqual(another.audit_path.read_bytes(),b"not json")
             with self.assertRaises(pool.PoolError):another.resume({"session":False})
@@ -125,7 +125,8 @@ class OSSecurity(unittest.TestCase):
                             time.sleep(.06)
                             try:sock.sendall(b"a")
                             except OSError:break
-                        self.assertEqual(sock.recv(1),b"")
+                        try:self.assertEqual(sock.recv(1),b"")
+                        except (ConnectionAbortedError,ConnectionResetError):pass # Windows closes via reset
                         self.assertLess(time.monotonic()-start,1.5)
                 self.assertEqual(call_http(p,"GET","/v1/models",token=key)[0],200)
             finally:h.shutdown();h.server_close();c.close()

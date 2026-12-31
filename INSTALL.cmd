@@ -17,8 +17,10 @@ if errorlevel 1 (
 choice /C YN /M "Install these files for your current Windows account"
 if errorlevel 2 exit /b 0
 set "DST=%LOCALAPPDATA%\QwenPool\app"
-if not exist "%DST%" mkdir "%DST%"
-if errorlevel 1 exit /b 1
+if not exist "%DST%" (
+ mkdir "%DST%"
+ if errorlevel 1 exit /b 1
+)
 for %%F in (pool.py entry.py demo_model.py desktop_worker.py desktop_worker.pyw worker.html admin.html caller.html pairing_info.py onboarding.py enrollment.py dedicated_key.py START-WORKER.cmd START-COORDINATOR.cmd README.md LICENSE THIRD_PARTY_NOTICES.md opencode.example.json) do (
  copy /y "%%F" "%DST%\%%F" >nul
  if errorlevel 1 exit /b 1

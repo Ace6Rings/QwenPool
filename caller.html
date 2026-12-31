@@ -2,34 +2,65 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qwen Pool · Chat</title>
 <style>
-:root{font-family:system-ui,Segoe UI,sans-serif;color-scheme:light dark;--line:#8885;--accent:#2375d8}body{max-width:850px;margin:auto;padding:12px}h1{font-size:1.2rem;margin:6px 0}section{border:1px solid var(--line);padding:12px;border-radius:9px;margin:9px 0}input,select,textarea{box-sizing:border-box;padding:8px;font:inherit;max-width:100%}input[type=password],textarea{width:100%}button{padding:8px 12px;font:inherit;cursor:pointer;border-radius:5px;margin:3px}button.primary{background:var(--accent);color:white;border-color:var(--accent)}.danger{color:#d44}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.counts{font-size:.85rem;margin:10px 0;opacity:.85}.bubble{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--line);border-radius:10px;margin:8px 0}.user{background:#2080ff18;margin-left:10%}.assistant{margin-right:6%}.author{font-size:.75rem;font-weight:bold;opacity:.75;display:block;margin-bottom:5px}.error{color:#d44;white-space:pre-wrap}.muted{opacity:.75;font-size:.85rem}#messages{min-height:180px}#send{resize:vertical;min-height:65px}#jobs{font-size:.85rem}.hidden{display:none}@media(max-width:550px){body{padding:8px}select{max-width:140px}.bubble{padding:9px}.user{margin-left:5%}}</style>
-<body><h1>Qwen Pool · Chat</h1><section id="login"><p>Enter your own individually authorized caller token (never share it). It remains in this page's memory only. Your selected host owner can review the actual pending/active input and sees your authorized name/ID, project, model, lane, purpose and job status in their local metadata audit. Send permitted context only; neither already forwarded input nor delivered output can be recalled.</p><input id="token" type="password" autocomplete="off" placeholder="Individual caller token"><button id="connect" class="primary">Connect</button></section>
-<div id="panel" hidden><div class="toolbar"><label>Model <select id="model"><option value="qwenpool/auto">Auto route</option></select></label><label>Reasoning <select id="reason"><option value="auto">Auto</option></select></label><label>Purpose <select id="purpose"><option value="chat">Chat</option><option value="code">Code</option><option value="test">Test</option><option value="docs">Docs</option><option value="data">Data</option><option value="review">Review</option><option value="planning">Planning</option><option value="mechanical">Mechanical</option><option value="interactive">Interactive</option><option value="critical">Critical</option><option value="other">Other</option></select></label><button id="logout">Sign out</button></div><div id="counts" class="counts">Connecting…</div><div id="messages"></div><section><textarea id="send" rows="3" placeholder="Ask a question or request code"></textarea><div class="toolbar"><button id="submit" class="primary">Send</button><button id="stop" disabled>Stop</button><span id="stopnote" class="muted" hidden>Disconnected from stream; cancel its exact job under Active jobs if still running.</span><button id="new">New chat</button><button id="export">Export chat</button><label>Output limit <input type="number" min="1" max="32768" value="4096" id="limit" style="width:90px"></label></div><p class="muted">Auto routes to an available compatible model. Text only. Chat remains in browser memory unless you export it. Only use this project's permitted data. Effort levels appear only when advertised by active workers.</p></section><details><summary>Connect a coding harness</summary><p class="muted">Use your own authorized caller token in your harness secret settings, not a shared key. This is an OpenAI-compatible private endpoint. Never expose this port publicly.</p><label>Base URL <input id="baseurl" readonly style="width:100%"></label><button id="copybase">Copy base URL</button><button id="copyconfig">Copy token-free OpenCode config</button><button id="downloadconfig">Download token-free config</button><p class="muted">Generated from your authorized online/busy models. Merge or review before using it in a project; no credentials are included. Use the one-shot launch-harness command from the README to provide your token privately.</p><p class="muted">Model IDs are listed in the Model menu; use qwenpool/auto, qwenpool/bulk, qwenpool/critical or an approved alias. T3/OpenCode setup is in the bundled README.</p></details><details><summary>Active jobs</summary><div id="jobs"></div></details></div>
-<p class="error" id="error" role="alert"></p>
+:root{font:16px system-ui,Segoe UI,sans-serif;color-scheme:light dark;--background:Canvas;--ink:CanvasText;--line:color-mix(in srgb,CanvasText 20%,transparent);--muted:color-mix(in srgb,CanvasText 70%,transparent);--accent:#2375d8;--panel:color-mix(in srgb,CanvasText 4%,Canvas);--user:color-mix(in srgb,#2375d8 12%,Canvas)}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--background);color:var(--ink);min-width:0}button,input,select,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;padding:9px;background:var(--background);max-width:100%}button{min-height:40px;cursor:pointer}button:disabled{opacity:.55;cursor:not-allowed}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #4e9df3;outline-offset:2px}h1,h2,p{margin:0}h1{font-size:1.1rem}h2{font-size:1rem}.muted{color:var(--muted);font-size:.85rem;line-height:1.45}.error{color:#c43f3f;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem}.top{border-bottom:1px solid var(--line);padding:12px 18px;display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:58px}.brand{display:flex;align-items:center;gap:9px}.logo{padding:5px 8px;border-radius:8px;background:var(--accent);color:#fff;font-weight:700;font-size:.85rem}.login{max-width:600px;margin:clamp(20px,8vh,80px) auto;padding:22px;border:1px solid var(--line);border-radius:14px;display:grid;gap:14px}.login input{width:100%;font-size:16px}.login-wrap{padding:12px}.layout{display:flex;flex-direction:column;height:100vh;height:100dvh;min-height:0}.shell{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(245px,300px);max-width:1440px;margin:auto;width:100%;overflow:hidden}.chat{display:grid;grid-template-rows:minmax(0,1fr) auto;min-width:0;min-height:0}.transcript{padding:20px 18px;overflow:auto;min-width:0;overscroll-behavior:contain;scrollbar-gutter:stable}.messages{max-width:850px;margin:auto;min-width:0}.empty{text-align:center;padding:clamp(28px,8vh,80px) 14px;color:var(--muted);display:grid;gap:8px}.bubble{min-width:0;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:12px 0;line-height:1.5;white-space:pre-wrap}.user{background:var(--user);margin-left:12%}.assistant{background:var(--panel);margin-right:8%}.author{font-size:.75rem;font-weight:700;color:var(--muted);display:block;margin-bottom:6px}.message-content{display:block;white-space:pre-wrap;overflow-wrap:anywhere}.code-block{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--background);border:1px solid var(--line);border-radius:7px;padding:10px;max-width:100%;overflow:auto;white-space:pre;overflow-wrap:normal;margin:8px 0}.code-label{display:block;font-size:.75rem;color:var(--muted);margin:6px 0 2px}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.composer{padding:10px 18px max(12px,env(safe-area-inset-bottom));border-top:1px solid var(--line);min-width:0}.composer-inner{max-width:850px;margin:auto;display:grid;gap:9px}.controls{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr);gap:8px}.controls label,.settings label{display:grid;gap:4px;font-size:.75rem;color:var(--muted);min-width:0}.controls select,.settings input{width:100%;min-width:0;font-size:14px}.composer textarea{min-height:76px;max-height:30vh;resize:vertical;width:100%;font-size:16px;line-height:1.4}.composer-actions{justify-content:space-between;gap:8px}.composer-actions .group,.top-actions{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.status-side{border-left:1px solid var(--line);padding:14px;overflow:auto;background:var(--panel);min-width:0}.status-side details{border-top:1px solid var(--line);padding:12px 0}.status-side summary{cursor:pointer;min-height:28px;overflow-wrap:anywhere}.settings{display:grid;gap:9px;padding:10px 0}.status-text{font-size:.85rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.job-row{display:flex;align-items:center;gap:6px;justify-content:space-between;margin:7px 0;font-size:.8rem}.job-row span{overflow-wrap:anywhere}.status-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:9px}.mobile-only{display:none}.footer-note{font-size:.75rem;color:var(--muted)}#error{min-height:0}#stopnote{white-space:normal}.support{font-size:.8rem;overflow-wrap:anywhere}.support p{margin:6px 0}.top-actions button{font-size:.9rem}.reasoning{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);font-size:.85rem}.metrics{margin-top:7px;font-size:.75rem;color:var(--muted)}
+@media(max-width:740px){.shell{grid-template-columns:minmax(0,1fr);position:relative}.status-side{display:none;position:absolute;inset:0 0 0 auto;width:min(100%,360px);z-index:5;box-shadow:-6px 0 24px #0003;background:var(--background);border-left:1px solid var(--line)}.status-side.open{display:block}.mobile-only{display:inline-block}.top{padding:8px 10px;min-height:52px}.top-actions{gap:4px}.top-actions button{padding:8px;font-size:.82rem;min-height:40px}.transcript{padding:12px 10px}.composer{padding:8px 10px max(10px,env(safe-area-inset-bottom))}.composer textarea{min-height:64px}.composer-actions button{min-height:44px;padding:8px 12px}.controls{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr);gap:5px}.controls select{font-size:16px;padding:7px 3px}.bubble{padding:10px;margin:8px 0}.user{margin-left:6%}.assistant{margin-right:3%}.brand .logo{display:none}.footer-note{font-size:.7rem}.top h1{font-size:.95rem}.status-side button{min-height:44px}.composer .muted{font-size:.78rem}}
+@media(max-width:350px){.controls{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.controls label:first-child{grid-column:1/-1}.composer-actions .group{gap:4px}.top-actions button{padding:6px}.brand h1{font-size:.9rem}}
+</style>
+<body><div class="layout"><header class="top"><div class="brand"><span class="logo" aria-hidden="true">QP</span><h1>Qwen Pool <span class="muted">· Chat</span></h1></div><div class="top-actions" id="top-actions" hidden><button id="new" type="button">New chat</button><button id="status-toggle" class="mobile-only" type="button" aria-controls="sidebar" aria-expanded="false">Settings</button><button id="logout" type="button">Sign out</button></div></header>
+<div class="login-wrap" id="login"><section class="login" aria-label="Caller sign in"><h2>Connect to your private pool</h2><p class="muted">Enter your own individually authorized caller token. It remains in this page's memory only. A selected host owner can review pending or active input and sees your authorized identity, project, model, lane, purpose and job status. Send permitted context only; forwarded input and delivered output cannot be recalled.</p><label for="token">Caller token</label><input id="token" type="password" autocomplete="off" placeholder="Individual caller token"><button id="connect" type="button" class="primary">Connect</button><p class="error" id="loginerror" role="alert"></p></section></div>
+<div id="panel" class="shell" hidden><main class="chat"><div id="transcript" class="transcript" aria-label="Chat transcript"><div id="messages" class="messages"><div id="empty" class="empty"><h2>What are we working on?</h2><p>Ask a question or share a bounded coding task. Auto selects an eligible worker.</p></div></div></div>
+<section class="composer" aria-label="Message composer"><div class="composer-inner"><div class="controls"><label>Model <select id="model"><option value="qwenpool/auto">Auto route</option></select></label><label>Reasoning <select id="reason"><option value="auto">Auto</option></select></label><label>Purpose <select id="purpose"><option value="chat">Chat</option><option value="code">Code</option><option value="test">Test</option><option value="docs">Docs</option><option value="data">Data</option><option value="review">Review</option><option value="planning">Planning</option><option value="mechanical">Mechanical</option><option value="interactive">Interactive</option><option value="critical">Critical</option><option value="other">Other</option></select></label></div>
+<textarea id="send" rows="3" maxlength="100000" aria-label="Message" placeholder="Ask a question or request code"></textarea><div class="toolbar composer-actions"><div class="group"><button id="submit" disabled class="primary" type="button">Send</button><button id="stop" type="button" disabled>Stop</button></div><span class="footer-note">Ctrl/⌘+Enter sends</span></div><p id="stopnote" class="muted" role="status" hidden></p><p id="error" class="error" role="alert"></p><p class="footer-note">Text only. Chat stays in this tab until export or sign-out. No browser file or terminal tools.</p></div></section></main>
+<aside class="status-side" id="sidebar" aria-label="Settings and pool status"><div class="status-head"><h2>Pool status</h2><button id="status-close" type="button" class="mobile-only">Close</button></div><p id="availability" class="muted" role="status"></p><p id="counts" class="status-text" role="status">Connecting…</p><details open><summary>Generation settings</summary><div class="settings"><label>Output limit <input type="number" min="1" max="32768" value="4096" id="limit"></label><p class="muted">Effort levels are offered only when advertised by available workers. Auto routes by eligible capabilities, not a specific PC.</p><button id="export" type="button">Export chat</button></div></details><details><summary>Active jobs</summary><div id="jobs"></div></details><details><summary>Connect a coding harness</summary><div class="settings support"><p class="muted">Use your own authorized caller token privately in your harness. This is an OpenAI-compatible local endpoint; never expose it publicly.</p><label>Base URL <input id="baseurl" readonly></label><button id="copybase" type="button">Copy base URL</button><button id="copyconfig" type="button">Copy token-free OpenCode config</button><button id="downloadconfig" type="button">Download token-free config</button><p class="muted">Generated from authorized online/busy models. Review before use. T3/OpenCode connection instructions are in the bundled README.</p></div></details></aside></div></div>
 <script>
 const $=x=>document.getElementById(x);
-let token='',messages=[],controller=null,modelcaps={},refreshing=false,lastModel='',sessionId=newSessionId(),activeJobId=null;
+let token='',messages=[],controller=null,modelcaps={},refreshing=false,lastModel='',sessionId=newSessionId(),activeJobId=null,epoch=0,stopRequested=false;
+const MAX_CHAT_BYTES=4*1024*1024,MAX_STREAM_CHARS=4*1024*1024;
+window.addEventListener('pagehide',()=>lockCaller());
+const mobile=matchMedia('(max-width:740px)');
+function syncSidebar(open=false){const side=$('sidebar');side.classList.toggle('open',mobile.matches&&open);side.inert=mobile.matches&&!open;document.querySelector('.chat').inert=mobile.matches&&open;$('status-toggle').setAttribute('aria-expanded',String(mobile.matches&&open));}
+$('status-toggle').onclick=()=>{const open=!$('sidebar').classList.contains('open');syncSidebar(open);if(open)$('status-close').focus();};
+$('status-close').onclick=()=>{syncSidebar(false);$('status-toggle').focus();};
+mobile.addEventListener('change',()=>syncSidebar(false));syncSidebar(false);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&mobile.matches&&$('sidebar').classList.contains('open')){$('status-close').click()}});
+function scrollChat(force=false){const t=$('transcript');if(force||t.scrollHeight-t.scrollTop-t.clientHeight<120)t.scrollTop=t.scrollHeight}
+function setBusy(busy){$('stop').disabled=!busy;$('new').disabled=busy;$('export').disabled=busy;for(const id of ['model','reason','purpose','limit'])$(id).disabled=busy;}
 const outputLimits=new Map();
 function newSessionId(){const a=new Uint8Array(16);crypto.getRandomValues(a);return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('')}
-function err(x){$('error').textContent=x||''}
+function err(x){const msg=String(x||'').slice(0,3000);$('error').textContent=$('panel').hidden?'':msg;$('loginerror').textContent=$('panel').hidden?msg:''}
 function headers(){return {'Authorization':'Bearer '+token,'Content-Type':'application/json'}}
 function lockCaller(message='Signed out.'){
-  if(controller)controller.abort();controller=null;activeJobId=null;token='';messages=[];modelcaps={};outputLimits.clear();lastModel='';sessionId=newSessionId();
-  $('token').value='';$('send').value='';$('messages').replaceChildren();$('jobs').replaceChildren();$('model').replaceChildren();$('reason').replaceChildren();$('counts').textContent='';$('limit').value=4096;$('stop').disabled=true;$('stopnote').hidden=true;$('panel').hidden=true;$('login').hidden=false;err(message)
+  ++epoch;if(controller)controller.abort();controller=null;activeJobId=null;stopRequested=false;token='';messages=[];modelcaps={};outputLimits.clear();lastModel='';sessionId=newSessionId();refreshing=false;
+  $('token').value='';$('send').value='';$('purpose').value='chat';resetTranscript();$('jobs').replaceChildren();$('model').replaceChildren();$('reason').replaceChildren();$('counts').textContent='';$('availability').textContent='';$('submit').disabled=true;$('limit').value=4096;$('stop').disabled=true;$('stopnote').hidden=true;$('panel').hidden=true;$('top-actions').hidden=true;$('login').hidden=false;syncSidebar(false);setBusy(false);err(message)
 }
 async function api(path,b){
-  const key=token;
-  const r=await fetch(path,{method:b===undefined?'GET':'POST',headers:headers(),...(b===undefined?{}:{body:JSON.stringify(b)})});
-  if(key!==token)throw Error('Caller session changed');
+  const key=token,seq=epoch;
+  const r=await fetch(path,{method:b===undefined?'GET':'POST',headers:headers(),cache:'no-store',credentials:'omit',redirect:'error',...(b===undefined?{}:{body:JSON.stringify(b)})});
+  if(key!==token||seq!==epoch)throw Error('Caller session changed');
   if(r.status===401){lockCaller('Authorization expired. Connect again.');throw Error('Authorization expired')}
   const d=await r.json().catch(()=>null);
+  if(key!==token||seq!==epoch)throw Error('Caller session changed');
   if(!r.ok)throw Error(typeof d?.error?.message==='string'?d.error.message:'HTTP '+r.status);
   if(!d)throw Error('Invalid server response');return d
 }
+function resetTranscript(){const empty=document.createElement('div'),h=document.createElement('h2'),p=document.createElement('p');empty.id='empty';empty.className='empty';h.textContent='What are we working on?';p.textContent='Ask a question or share a bounded coding task. Auto selects an eligible worker.';empty.append(h,p);$('messages').replaceChildren(empty)}
 function addBubble(role,txt){
-  let r=document.createElement('div');r.className='bubble '+role;
-  let a=document.createElement('span');a.className='author';a.textContent=role.toUpperCase();
-  let content=document.createElement('span');content.textContent=txt;r.append(a,content);$('messages').append(r);return content
+  $('empty')?.remove();const r=document.createElement('article');r.className='bubble '+role;
+  const a=document.createElement('span');a.className='author';a.textContent=role.toUpperCase();
+  const content=document.createElement('div');content.className='message-content';content.textContent=txt;r.append(a,content);$('messages').append(r);scrollChat(true);return content
+}
+// Fence highlighting is intentionally a DOM-only presentation of literal text. No links,
+// raw HTML, SVG, syntax plug-ins, URLs, or generated markup are interpreted.
+function renderFences(target,value){
+  const chunks=value.split(/\r?\n/);let inside=false,code=null,label=null,plain=[],codeLines=[];const fragment=document.createDocumentFragment();
+  function flush(){if(plain.length){const node=document.createElement('span');node.textContent=plain.join('\n');fragment.append(node);plain=[]}}
+  for(const line of chunks){
+    if(!inside){const match=/^```([A-Za-z0-9_+.-]{0,32})\s*$/.exec(line);if(match){flush();inside=true;codeLines=[];label=document.createElement('span');label.className='code-label';label.textContent=match[1]||'Code';code=document.createElement('pre');code.className='code-block';fragment.append(label,code);continue}plain.push(line)}
+    else if(/^```\s*$/.test(line)){inside=false;code.textContent=codeLines.join('\n');code=null;codeLines=[]}
+    else{codeLines.push(line)}
+  }
+  if(inside&&code)code.textContent=codeLines.join('\n');flush();target.replaceChildren(fragment);
 }
 function efforts(){
   const old=$('reason').value,model=$('model').value,alias=model.startsWith('qwenpool/')?model.slice(9):'';
@@ -38,7 +69,17 @@ function efforts(){
   for(let v of [...(info.auto_reasoning?['auto']:[]),...['off','low','medium','high'].filter(e=>vals.includes(e))]){
     let o=document.createElement('option');o.value=v;o.textContent=v[0].toUpperCase()+v.slice(1);$('reason').append(o)
   }
-  if([...$('reason').options].some(o=>o.value===old))$('reason').value=old;
+  const offered=[...$('reason').options].some(o=>o.value===old);
+  if(offered)$('reason').value=old;
+  else if(old&&old!=='auto'&&model===lastModel){
+    const option=document.createElement('option');
+    option.textContent='Unavailable · '+old;option.value=old;option.disabled=true;
+    $('reason').append(option);$('reason').value=old
+  }
+  const unavailable=!alias||!Object.hasOwn(modelcaps,alias);
+  $('availability').textContent=!Object.keys(modelcaps).length?'No eligible workers are online. Ask your host to check permissions and availability.'
+    : unavailable?'Selected model unavailable. Choose a model or wait for it to return.'
+    : $('reason').selectedOptions?.[0]?.disabled?'Selected reasoning level unavailable. Choose another level or wait.':'';
   // Remember each explicit model limit across periodic refreshes/model changes.
   if(model!==lastModel){
     if(lastModel&&Number.isInteger(+$('limit').value)&&+$('limit').value>0)outputLimits.set(lastModel,+$('limit').value);
@@ -48,35 +89,36 @@ function efforts(){
     $('limit').value=max
   }
   $('limit').max=max;
-  $('submit').disabled=!!controller||!alias||!$('reason').value
+  $('submit').disabled=!!controller||unavailable||!!$('reason').selectedOptions?.[0]?.disabled||!$('reason').value
 }
 $('limit').onchange=()=>{if(lastModel&&Number.isInteger(+$('limit').value)&&+$('limit').value>0)outputLimits.set(lastModel,+$('limit').value)};
 async function refresh(){
-  if(!token||refreshing||document.hidden)return;refreshing=true;
+  if(!token||refreshing||document.hidden)return;refreshing=true;const ownEpoch=epoch;
   try{
-    let d=await api('/api/caller-state');
-    $('counts').textContent='PCs '+d.counts.total+' · Online '+d.counts.online+' · Busy '+d.counts.busy+' · Offline '+d.counts.offline+' · Paused '+d.counts.paused+' · Allowed lanes '+d.lanes.join(', ')+' · Max '+d.max_jobs+' active/queued';
-    let old=$('model').value;modelcaps=d.models;$('model').replaceChildren();
+    let d=await api('/api/caller-state');if(ownEpoch!==epoch)return;
+    $('counts').textContent='PCs '+d.counts.total+' · Online '+d.counts.online+' · Busy '+d.counts.busy+' · Offline '+d.counts.offline+' · Paused '+d.counts.paused+'\nAllowed lanes: '+d.lanes.join(', ')+'\nMax '+d.max_jobs+' active/queued';
+    let old=$('model').value||lastModel;modelcaps=d.models; if(!controller){$('model').replaceChildren();
     for(let v of Object.keys(modelcaps).sort((a,b)=>a==='auto'?-1:b==='auto'?1:a.localeCompare(b))){
       let o=document.createElement('option');o.value='qwenpool/'+v;
       o.textContent=v==='auto'?'Auto · interactive':v==='bulk'?'Bulk · mechanical':v==='critical'?'Critical · qualified':v.startsWith('bulk.')?'Bulk · '+v.slice(5):v.startsWith('critical.')?'Critical · '+v.slice(9):v;$('model').append(o)
     }
     if([...$('model').options].some(o=>o.value===old))$('model').value=old;
-    efforts();$('jobs').replaceChildren();
+    else if(old){const o=document.createElement('option');o.value=old;o.textContent='Unavailable · '+old.slice(9);o.disabled=true;$('model').append(o);$('model').value=old}
+    efforts();}$('jobs').replaceChildren();
     for(let j of d.jobs.slice().reverse().filter(x=>!['done','failed','cancelled','expired','declined'].includes(x.state))){
-      let r=document.createElement('div');r.textContent=j.state+' '+j.id.slice(0,8)+' ';
+      let r=document.createElement('div');r.className='job-row';let label=document.createElement('span');label.textContent=j.state+' '+j.id.slice(0,8);r.append(label);
       let b=document.createElement('button');b.textContent='Cancel';
       b.onclick=async()=>{try{await api('/api/cancel',{id:j.id});await refresh()}catch(e){if(token)err(e.message)}};
       r.append(b);$('jobs').append(r)
     }
-  }catch(e){if(token)err(e.message)}finally{refreshing=false}
+  }catch(e){if(token&&ownEpoch===epoch)err(e.message)}finally{if(ownEpoch===epoch)refreshing=false}
 }
 $('connect').onclick=async()=>{
-  if(token)return;token=$('token').value.trim();$('token').value='';
-  try{await api('/api/caller-state');$('login').hidden=true;$('panel').hidden=false;err('');await refresh()}
-  catch(e){if(token)lockCaller('Could not connect. '+e.message)}
+  if(token)return;token=$('token').value.trim();$('token').value='';if(!token){err('Enter your individual caller token.');return}const ownEpoch=++epoch;$('connect').disabled=true;
+  try{await api('/api/caller-state');if(ownEpoch!==epoch)return;$('login').hidden=true;$('panel').hidden=false;$('top-actions').hidden=false;syncSidebar(false);err('');await refresh();if(ownEpoch===epoch)$('send').focus()}
+  catch(e){if(token&&ownEpoch===epoch)lockCaller('Could not connect. '+e.message)}finally{$('connect').disabled=false}
 };
-$('logout').onclick=()=>{lockCaller();window.location.reload()};$('model').onchange=efforts;
+$('logout').onclick=()=>{lockCaller();window.location.reload()};$('token').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();$('connect').click()}});$('send').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.isComposing){e.preventDefault();if(!$('submit').disabled)$('submit').click()}});$('model').onchange=efforts;$('reason').onchange=efforts;
 async function getConfig(){let d=await api('/api/opencode-config');d.providers.qwenpool.settings.baseURL=window.location.origin+'/v1';return JSON.stringify(d,null,2)+'\n'}
 $('copyconfig').onclick=async()=>{try{await navigator.clipboard.writeText(await getConfig())}catch(e){if(token)err('Copy unavailable; use Download instead.')}};
 $('downloadconfig').onclick=async()=>{try{let url=URL.createObjectURL(new Blob([await getConfig()],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='qwenpool.opencode.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(e){if(token)err(e.message)}};
@@ -87,15 +129,15 @@ function sseData(event){
 }
 $('submit').onclick=async()=>{
   let input=$('send').value.trim(),limit=+$('limit').value;
-  if(!input||!token||controller)return;
+  if(!input||!token||controller||$('submit').disabled)return;
   if(!Number.isInteger(limit)||limit<1||limit>+$('limit').max){err('Enter a valid output limit.');return}
-  err('');$('stopnote').hidden=true;messages.push({role:'user',content:input});$('send').value='';addBubble('user',input);
+  if(messages.length>=510||new TextEncoder().encode(JSON.stringify([...messages,{role:'user',content:input}])).length>MAX_CHAT_BYTES){err('Conversation is too large. Export it and start a new chat.');return}err('');$('stopnote').hidden=true;messages.push({role:'user',content:input});$('send').value='';addBubble('user',input);
   let out=addBubble('assistant','Waiting for a worker…');
   let details=document.createElement('details'),summary=document.createElement('summary'),reason=document.createElement('div'),usage=document.createElement('p');
-  summary.textContent='Model reasoning (when supplied)';details.hidden=true;details.append(summary,reason);usage.className='muted';usage.hidden=true;out.parentElement.prepend(details);out.parentElement.append(usage);
-  let answer='',thought='',complete=false;const requestToken=token;const ownController=new AbortController();controller=ownController;activeJobId=null;$('submit').disabled=true;$('stop').disabled=false;
+  summary.textContent='Model reasoning (when supplied)';details.hidden=true;reason.className='reasoning';details.append(summary,reason);usage.className='metrics';usage.hidden=true;out.parentElement.prepend(details);out.parentElement.append(usage);
+  let answer='',thought='',complete=false;const requestToken=token,requestEpoch=epoch;const ownController=new AbortController();controller=ownController;activeJobId=null;stopRequested=false;$('submit').disabled=true;setBusy(true);
   function eventData(event){
-    if(complete)return;
+    if(complete||stopRequested)return;
     let data=sseData(event);if(!data)return;
     if(data==='[DONE]'){complete=true;return}
     let v=JSON.parse(data);if(v.error)throw Error(typeof v.error.message==='string'?v.error.message:'Model failed');
@@ -109,19 +151,19 @@ $('submit').onclick=async()=>{
     }
     let delta=v.choices?.[0]?.delta;
     let r=typeof delta?.reasoning_content==='string'?delta.reasoning_content:typeof delta?.reasoning==='string'?delta.reasoning:'';
-    if(r){thought+=r;reason.textContent=thought;details.hidden=false}
-    if(typeof delta?.content==='string'){answer+=delta.content;out.textContent=answer}
+    if(r){thought+=r;if(thought.length+answer.length>MAX_STREAM_CHARS)throw Error('Response exceeded local preview limit');reason.textContent=thought;details.hidden=false}
+    if(typeof delta?.content==='string'){const near=$('transcript').scrollHeight-$('transcript').scrollTop-$('transcript').clientHeight<120;answer+=delta.content;if(thought.length+answer.length>MAX_STREAM_CHARS)throw Error('Response exceeded local preview limit');out.textContent=answer;scrollChat(near)}
   }
   try{
     let payload={model:$('model').value,messages:messages,stream:true,max_tokens:limit,pool_purpose:$('purpose').value,pool_session_id:sessionId};
     // stream_options not requested: v0.1.5 permits but does not advertise individual backend support.
     if($('reason').value!=='auto')payload.reasoning_effort=$('reason').value;
-    const r=await fetch('/v1/chat/completions',{method:'POST',headers:headers(),body:JSON.stringify(payload),signal:ownController.signal});
-    if(requestToken!==token)throw Error('Caller session changed');
+    const r=await fetch('/v1/chat/completions',{method:'POST',headers:headers(),body:JSON.stringify(payload),signal:ownController.signal,cache:'no-store',credentials:'omit',redirect:'error'});
+    if(requestToken!==token||requestEpoch!==epoch)throw Error('Caller session changed');
     if(r.status===401){lockCaller('Authorization expired. Connect again.');return}
     if(!r.ok){let d=await r.json().catch(()=>null);throw Error(typeof d?.error?.message==='string'?d.error.message:'HTTP '+r.status)}
     const candidateJobId=r.headers.get('X-QwenPool-Job-ID');if(controller===ownController&&requestToken===token&&typeof candidateJobId==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(candidateJobId))activeJobId=candidateJobId;
-    let reader=r.body.getReader(),decoder=new TextDecoder(),buf='';
+    if(!r.body||!String(r.headers.get('content-type')).toLowerCase().includes('text/event-stream'))throw Error('Invalid stream response');let reader=r.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true}),buf='';
     function consume(eof){
       // Preserve CR at chunk end until the next chunk, then normalize boundaries.
       buf=buf.replace(/\r\n/g,'\n').replace(/\r(?!$)/g,'\n');
@@ -129,37 +171,37 @@ $('submit').onclick=async()=>{
       let k;while((k=buf.indexOf('\n\n'))>=0){let ev=buf.slice(0,k);buf=buf.slice(k+2);eventData(ev)}
       if(eof&&buf.trim()){eventData(buf);buf=''}
     }
-    for(;;){let {value,done}=await reader.read();if(requestToken!==token)throw Error('Caller session changed');
+    for(;;){let {value,done}=await reader.read();if(requestToken!==token||requestEpoch!==epoch)throw Error('Caller session changed');
       if(done){buf+=decoder.decode();consume(true);break}
-      buf+=decoder.decode(value,{stream:true});consume(false)
+      buf+=decoder.decode(value,{stream:true});if(buf.length>MAX_STREAM_CHARS)throw Error('Response chunk exceeded local preview limit');consume(false)
     }
-    if(!complete)throw Error('Stream interrupted');
+    if(!complete||stopRequested)throw Error('Stream interrupted');
     messages.push({role:'assistant',content:answer});
-    if(!answer)out.textContent='(No text output)'
+    if(answer)renderFences(out,answer);else out.textContent='(No text output)';scrollChat()
   }catch(e){
-    if(requestToken===token){
+    ownController.abort();if(requestToken===token&&requestEpoch===epoch){
       err(e.name==='AbortError'?'Disconnected from stream. Check Active jobs for current cancellation status.':e.message);
       out.textContent=(answer||'')+'\n[Incomplete response; not added to context]';messages.pop()
     }
   }finally{
-    if(controller===ownController){controller=null;activeJobId=null;$('stop').disabled=true;efforts();refresh()}
+    if(controller===ownController){controller=null;activeJobId=null;stopRequested=false;setBusy(false);efforts();refresh()}
   }
 };
 $('stop').onclick=async()=>{
   const own=controller,key=token,id=activeJobId;
   if(!own||!key)return;
-  $('stop').disabled=true;$('stopnote').hidden=false;
+  stopRequested=true;$('stop').disabled=true;$('stopnote').hidden=false;
   $('stopnote').textContent='Disconnecting stream. Job cancellation status unknown; check Active jobs.';
   if(id){
     const limit=new AbortController(),timer=setTimeout(()=>limit.abort(),2500);
     try{
-      const r=await fetch('/api/cancel',{method:'POST',headers:{'Authorization':'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({id}),signal:limit.signal});
+      const r=await fetch('/api/cancel',{method:'POST',headers:{'Authorization':'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({id}),signal:limit.signal,cache:'no-store',credentials:'omit',redirect:'error'});
       if(token===key&&controller===own&&r.ok)$('stopnote').textContent='Cancellation requested for this job. The worker may still be draining its current request.';
     }catch(e){}finally{clearTimeout(timer)}
   }
   if(token===key&&controller===own){own.abort();refresh()}
 };
-$('new').onclick=()=>{if(controller)return;if(confirm('Clear this browser chat?')){messages=[];sessionId=newSessionId();$('messages').replaceChildren()}};
+$('new').onclick=()=>{if(controller)return;if(confirm('Clear this browser chat?')){messages=[];sessionId=newSessionId();$('send').value='';resetTranscript();$('stopnote').hidden=true;err('');$('send').focus()}};
 $('export').onclick=()=>{if(!token)return;let url=URL.createObjectURL(new Blob([JSON.stringify(messages,null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='qwen-pool-chat.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 setInterval(refresh,2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
 </script></body></html>

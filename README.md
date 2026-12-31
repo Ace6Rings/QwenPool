@@ -1,3 +1,39 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
+# QwenPool
+
+Share a local AI model with approved friends. Each host controls which requests run on their PC.
+
+## Try QwenPool on one Windows PC
+
+[**Download QwenPool-0.1.6-rc1.zip**](https://github.com/Ace6Rings/QwenPool/releases/download/v0.1.6-rc1/QwenPool-0.1.6-rc1.zip) · [Python for Windows](https://www.python.org/downloads/windows/) · [Full setup guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc1/START-HERE.md)
+
+You need **Windows and Python 3.10 or newer**. The demo simulates a model on your PC. You can try both sides without a GPU, a model download, a second computer or a VPN.
+
+1. Right-click the downloaded ZIP and choose **Extract All**. Open the extracted folder.
+2. Double-click **START-HERE.cmd**. Choose **1** to check your setup. Look for **Local synthetic checks complete**.
+3. Open **START-HERE.cmd** again and choose **2**. Leave that window open.
+4. Open the two addresses from the window in separate browser tabs. Copy the **owner key** into the **Host** tab and the **caller token** into the **Caller** tab.
+5. Send “Hello” in **Caller**. Switch to **Host** and click **Approve this job**. Return to **Caller**.
+
+You should see **“Synthetic quickstart passed. No real model ran.”** Press Enter in the terminal to end the demo. The temporary keys expire when it closes.
+
+**Keep both keys private.** If anything fails, share the step number and error message only. Leave out keys, screenshots of the terminal, prompts and personal files.
+
+### Testing with friends
+
+Have each friend pass the local demo first. The [multi-PC guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc1/START-HERE.md#persistent-test-with-a-coordinator-and-a-worker) covers the private coordinator, host consent and individual caller tokens. Joining the network alone does not grant access. Keep dashboard and model ports private.
+
+This prerelease is for synthetic testing. Real Swift/Basalt inference, physical GPU release and cross-machine pairing still need verification. Use the named ZIP above for the tested build.
+
+<details>
+<summary>Archived 0.1.5 technical reference and SSH relay format</summary>
+
+# QwenPool 0.1.6-rc1 | Historical reference below
+
+**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC1.
+
+---
+
 # Qwen Pool 0.1.5 candidate
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 
@@ -183,3 +219,5 @@ local clients, not a malicious local transport flood; never expose these
 listeners directly to the public Internet.
 
 Official Windows API references: https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getnamedsecurityinfow and https://learn.microsoft.com/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse .
+
+</details>
