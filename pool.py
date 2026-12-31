@@ -48,8 +48,19 @@ class DefinitiveBackendFailure(PoolError):
 
 def as_json(obj): return json.dumps(obj,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
 def from_json(raw):
-    try: return json.loads(raw.decode("utf-8"),parse_constant=lambda s: (_ for _ in ()).throw(ValueError(s)))
-    except (ValueError,UnicodeError,RecursionError) as e: raise PoolError("Malformed JSON") from e
+    def unique_object(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result:raise ValueError("Duplicate JSON key")
+            result[key]=value
+        return result
+    def finite_number(value):
+        number=float(value)
+        if not math.isfinite(number):raise ValueError("Non-finite JSON number")
+        return number
+    try:
+        return json.loads(raw.decode("utf-8"),object_pairs_hook=unique_object,parse_float=finite_number,parse_constant=lambda s: (_ for _ in ()).throw(ValueError(s)))
+    except (ValueError,UnicodeError,RecursionError) as e:raise PoolError("Malformed JSON") from e
 
 def check_request_structure(raw,*,envelope=False):
     """Bound container depth and allocation-heavy JSON structure before decoding.
@@ -1428,6 +1439,7 @@ class Coordinator:
         self.root=root; self.port=port; self.ui=secrets.token_urlsafe(32);self.lock=threading.RLock();self.stop=threading.Event();self.nodes={};self.projects={};self.project_gates={};self.grant_epochs={};self.callers={};self.caller_epochs={};self.jobs={};self.threads=concurrent.futures.ThreadPoolExecutor(max_workers=64)
         self.path=root/"coordinator.json"
         self.release_changed=threading.Condition(self.lock)
+        self.scheduler_generation=0
         self.removal_path=root/"worker-removals.pending.json"
         self.pending_removals=set()
         self.config=from_json(read_private(self.path)) if self.path.exists() else {"workers":[],"projects":[],"callers":[]}
@@ -1605,6 +1617,7 @@ class Coordinator:
                 self.caller_epochs[cid]+=1
                 for j in self.jobs.values():
                     if j.get("caller_id")==cid and j["state"] not in TERMINAL:j["cancel"]=True
+                self.scheduler_changed_locked()
                 self.restrict_grant("rotations" if rotate else "callers",cid)
                 result=self.caller_public(c)
                 if token:result["token"]=token
@@ -1633,6 +1646,7 @@ class Coordinator:
                 p["enabled"]=False
                 for j in self.jobs.values():
                     if j["project"]==name and j["state"] not in TERMINAL:j["cancel"]=True
+                self.scheduler_changed_locked()
                 self.restrict_grant("projects",name)
                 return {"ok":True}
     def check_grant(self,project,epoch=None,lane=None):
@@ -1783,15 +1797,24 @@ class Coordinator:
             state=self.validate_health(self.rpc(n,{"op":"status"}))
             with self.lock:
                 if revision!=n.status_revision:return
+                changed=self.status(n)!=state["state"] or n.health!=state
                 n.last=time.monotonic();n.health=state;n.error=""
+                if changed:self.scheduler_changed_locked()
                 if state["state"]=="online" and state["accepting"]:
                     n.drain_caller=None
                     self.release_changed.notify_all()
         except Exception as e:
             with self.lock:
-                if revision==n.status_revision:n.error=str(e)[:160];n.last=0;n.health={}
+                if revision==n.status_revision:
+                    n.error=str(e)[:160];n.last=0;n.health={}
+                    self.scheduler_changed_locked()
         finally:
             with self.lock:n.ping_pending=False
+    def scheduler_changed_locked(self):
+        # State changes and dispatch reservations wake queued handlers without
+        # waiting for the next polling interval. Caller holds self.lock.
+        self.scheduler_generation+=1
+        self.release_changed.notify_all()
     def prune_jobs_locked(self):
         now=time.monotonic()
         for key,(node,expiry) in list(self.affinity.items()):
@@ -1811,6 +1834,7 @@ class Coordinator:
             try:self.save(prospective)
             except (OSError,ValueError,TypeError):raise PoolError("Scheduling policy not saved; prior policy preserved",503) from None
             self.config=prospective
+            self.scheduler_changed_locked()
             return {"ok":True,"reserved_critical_slots":reserve,"critical_admission_slots":headroom,"interactive_admission_slots":interactive}
     def heartbeat_loop(self):
         while not self.stop.is_set():
@@ -1881,56 +1905,102 @@ class Coordinator:
         if r["effort"]!="auto" and r["effort"] not in h.get("efforts",[]):return False
         if r["tools"] and h.get("tools") is not True:return False
         return self.estimate(n,r)<=self.safe_number(h.get("max_seconds"),600,10,1800)
+    def ready_options(self,ready,project,r):
+        options=[n for n in ready if self.suitable(n,project,r)]
+        if options and r["lane"]=="bulk" and self.config["reserved_critical_slots"]:
+            # Protect owner-qualified critical capacity across overlapping
+            # enabled project grants, even when Critical is not in the queue.
+            reserved_ids=set()
+            for allowed_project,p in self.projects.items():
+                if not p["enabled"]:continue
+                ready_critical=[n for n in ready if n.health.get("accepting") is True and allowed_project in n.projects and allowed_project in n.health.get("projects",[]) and "critical" in n.health.get("task_modes",[]) and n.health.get("critical_quality_confirmed") is True]
+                rank=lambda node:(self.estimate(node,{"input":r["input"],"output":min(512,node.health["max_tokens"])}),node.id)
+                reserved_ids.update(n.id for n in sorted(ready_critical,key=rank)[:self.config["reserved_critical_slots"]])
+            options=[n for n in options if n.id not in reserved_ids]
+        return options
+    @staticmethod
+    def bulk_tier(n):
+        return ("critical" in n.health.get("task_modes",[]),"interactive" in n.health.get("task_modes",[]))
+    def ranked_options(self,options,r,*,touch_affinity=False):
+        if r["lane"]=="bulk":
+            # Keep the least capable adequate nodes busy first.
+            ordered=sorted(options,key=lambda n:(self.bulk_tier(n),-self.estimate(n,r),n.completed,n.id))
+        else:ordered=sorted(options,key=lambda n:(self.estimate(n,r),n.completed,n.id))
+        key=r.get("affinity_key");entry=self.affinity.get(key)
+        if ordered and entry and entry[1]>time.monotonic():
+            best=ordered[0];preferred=next((n for n in ordered if n.id==entry[0]),None)
+            if preferred and (r["lane"]!="bulk" or self.bulk_tier(preferred)==self.bulk_tier(best)) and self.estimate(preferred,r)<=self.estimate(best,r)*1.15+0.5:
+                ordered.remove(preferred);ordered.insert(0,preferred)
+                if touch_affinity:self.affinity.move_to_end(key)
+        return ordered
+    def compatible_spares(self,earlier,options):
+        """Return current choices that preserve every earlier virtual claim.
+
+        Each prior job has at most one claim. An augmenting path may move a
+        virtual claim, never an actual reservation or execution. A move must
+        also retain the earlier request's near-equivalent routing estimate
+        (the existing soft-affinity tolerance) and bulk capability tier.
+        The existing 32-worker/64-job limits bound this matching.
+        """
+        edges={jid:tuple(self.ranked_options(candidates,r)) for jid,candidates,r in earlier}
+        requirements={jid:r for jid,_,r in earlier}
+        estimates={jid:{n.id:self.estimate(n,requirements[jid]) for n in nodes} for jid,nodes in edges.items()}
+        tiers={n.id:self.bulk_tier(n) for nodes in edges.values() for n in nodes}
+        claims={}
+        def alternatives(jid,previous):
+            if previous is None:return edges[jid]
+            r=requirements[jid];cost=estimates[jid]
+            return [n for n in edges[jid] if
+                    (r["lane"]!="bulk" or tiers[n.id]<=tiers[previous.id]) and cost[n.id]<=cost[previous.id]*1.15+0.5]
+        def claim(jid,seen,previous=None):
+            candidates=alternatives(jid,previous)
+            # Prefer a free worker before rearranging any prior claim.
+            for n in candidates:
+                if n.id not in seen and n.id not in claims:
+                    seen.add(n.id);claims[n.id]=jid;return True
+            for n in candidates:
+                if n.id in seen:continue
+                seen.add(n.id)
+                if claim(claims[n.id],seen,n):
+                    claims[n.id]=jid;return True
+            return False
+        for jid,_,_ in earlier:claim(jid,set())
+        baseline=claims.copy();spares=[]
+        for n in options:
+            claims=baseline.copy()
+            if n.id not in claims or claim(claims[n.id],{n.id},n):spares.append(n)
+        return spares
     def allocate(self,project,jid,request,epoch=None):
         with self.lock:
             current=self.jobs[jid]
             self.check_grant(project,epoch,current["lane"])
             if current["cancel"]:raise PoolError("Cancelled",409)
             r=current["requirements"];lane=r["lane"];priority={"critical":0,"interactive":1,"bulk":2}
-            options=[n for n in self.nodes.values() if self.status(n)=="online" and self.suitable(n,project,r)]
-            # A queued higher-priority request may claim a compatible ready node.
-            # No speculative duplication or preemption of a running worker.
-            queued=[j for j in self.jobs.values() if j["id"]!=jid and j["state"]=="queued" and not j["cancel"] and self.projects.get(j["project"],{}).get("enabled") and (priority[j["requirements"]["lane"]],j["created"])<(priority[lane],current["created"])]
-            options=[n for n in options if not any(self.suitable(n,j["project"],j["requirements"]) for j in queued)]
-            if lane=="bulk" and self.config["reserved_critical_slots"]:
-                # Reserve the fastest ready owner-qualified critical slots in
-                # each project's approved capacity. Critical-only machines
-                # naturally count as ready reserved capacity. Bulk can spill
-                # onto remaining mixed nodes, never preempt an active job.
-                reserved_ids=set()
-                for allowed_project,p in self.projects.items():
-                    if not p["enabled"]:continue
-                    ready_critical=[n for n in self.nodes.values() if self.status(n)=="online" and n.health.get("accepting") is True and allowed_project in n.projects and allowed_project in n.health.get("projects",[]) and "critical" in n.health.get("task_modes",[]) and n.health.get("critical_quality_confirmed") is True]
-                    rank=lambda node:(self.estimate(node,{"input":r["input"],"output":min(512,node.health["max_tokens"])}),node.id)
-                    reserved_ids.update(n.id for n in sorted(ready_critical,key=rank)[:self.config["reserved_critical_slots"]])
-                options=[n for n in options if n.id not in reserved_ids]
+            ready=[n for n in self.nodes.values() if self.status(n)=="online"]
+            options=self.ready_options(ready,project,r)
+            # A higher-priority (or earlier same-lane) queued request gets one
+            # compatible virtual claim, not every worker it could possibly use.
+            # Already reserved jobs have real claims; do not count them twice.
+            reserved_jobs={n.reserved for n in self.nodes.values() if n.reserved}
+            order=lambda j:(priority[j["requirements"]["lane"]],j["created"],j["id"])
+            queued=sorted((j for j in self.jobs.values() if j["id"]!=jid and j["id"] not in reserved_jobs and j["state"]=="queued" and not j["cancel"] and self.projects.get(j["project"],{}).get("enabled") and order(j)<order(current)),key=order)
+            if options and queued:
+                earlier=[(j["id"],self.ready_options(ready,j["project"],j["requirements"]),j["requirements"]) for j in queued]
+                options=self.compatible_spares(earlier,options)
             if not options:return None
-            if lane=="bulk":
-                # Use the least capable *adequate* worker first, especially ones
-                # the owner reserved for bulk. Critical-only nodes are ineligible.
-                n=min(options,key=lambda x:("critical" in x.health.get("task_modes",[]),"interactive" in x.health.get("task_modes",[]),-self.estimate(x,r),x.completed,x.id))
-                key=r.get("affinity_key");entry=self.affinity.get(key)
-                if entry and entry[1]>time.monotonic():
-                    preferred=next((x for x in options if x.id==entry[0]),None)
-                    tier=lambda x:("critical" in x.health.get("task_modes",[]),"interactive" in x.health.get("task_modes",[]))
-                    if preferred and tier(preferred)==tier(n) and self.estimate(preferred,r)<=self.estimate(n,r)*1.15+0.5:n=preferred;self.affinity.move_to_end(key)
-            else:
-                n=min(options,key=lambda x:(self.estimate(x,r),x.completed,x.id))
-                key=r.get("affinity_key");entry=self.affinity.get(key)
-                if entry and entry[1]>time.monotonic():
-                    preferred=next((x for x in options if x.id==entry[0]),None)
-                    if preferred and self.estimate(preferred,r)<=self.estimate(n,r)*1.15+0.5:n=preferred;self.affinity.move_to_end(key)
-                # Critical requests may briefly await a faster known finishing
-                # node if it is materially earlier than the best ready machine.
-                if lane=="critical":
-                    ready=self.estimate(n,r);now=time.monotonic()
-                    for busy in self.nodes.values():
-                        old=self.jobs.get(busy.reserved)
-                        if busy is n or not old or not self.suitable(busy,project,r) or old["state"]!="running":continue
-                        eta=old.get("predicted_done",0)-now
-                        if 0<eta<=2 and eta+self.estimate(busy,r)<ready*.8:return None
+            n=self.ranked_options(options,r,touch_affinity=True)[0]
+            # Critical requests may briefly await a faster known finishing
+            # node if it is materially earlier than the best ready machine.
+            if lane=="critical":
+                ready=self.estimate(n,r);now=time.monotonic()
+                for busy in self.nodes.values():
+                    old=self.jobs.get(busy.reserved)
+                    if busy is n or not old or not self.suitable(busy,project,r) or old["state"]!="running":continue
+                    eta=old.get("predicted_done",0)-now
+                    if 0<eta<=2 and eta+self.estimate(busy,r)<ready*.8:return None
             n.status_revision+=1
             n.reserved=jid;current["requirements"]["reserved_capability_epoch"]=n.health.get("capability_epoch");current["expected_seconds"]=round(self.estimate(n,r),3);current["predicted_done"]=time.monotonic()+current["expected_seconds"]
+            self.scheduler_changed_locked()
             return n
     def cancel(self,jid,grant_epoch=None):
         jid=uuidstr(jid)
@@ -1943,7 +2013,7 @@ class Coordinator:
                 if isinstance(grant_epoch,CallerGrantStamp):
                     self.check_grant(j["project"],grant_epoch)
                     if j.get("caller_id")!=grant_epoch.caller_id:raise PoolError("Job unavailable",404)
-                if j["state"] not in TERMINAL:j["cancel"]=True;j["state"]="cancelling"
+                if j["state"] not in TERMINAL:j["cancel"]=True;j["state"]="cancelling";self.scheduler_changed_locked()
                 return {"ok":True}
     def models(self,project,grant_epoch=None):
         with self.lock:
@@ -2013,6 +2083,7 @@ class Coordinator:
                 if occupied>=self.callers[epoch.caller_id]["max_jobs"]:
                     raise PoolError("Individual caller active/queued or awaiting worker release limit reached",429)
             self.jobs[jid]=j
+            self.scheduler_changed_locked()
         n=None; accepted=False; uncertain=False; terminal_success=False; worker_terminal=False; started=time.monotonic();cursor=0;stream_bytes=0;stream_events=0
         def cancelled():
             with self.lock:return j["cancel"]
@@ -2026,10 +2097,16 @@ class Coordinator:
             while n is None:
                 if cancelled():raise PoolError("Cancelled",409)
                 if time.monotonic()-started>min(30,wait_timeout):raise PoolError("No eligible worker accepted the job",503)
+                with self.lock:generation=self.scheduler_generation
+                # allocate() owns its own short lock; do not extend it over
+                # dispatch hooks or another thread's permission change.
                 n=self.allocate(project,jid,request,epoch)
                 if n is None:
                     if on_events:deliver(on_events,[])
-                    time.sleep(.25)
+                    # Capture the revision before allocation so a capacity
+                    # change during a callback cannot be a lost wakeup.
+                    with self.release_changed:
+                        self.release_changed.wait_for(lambda:self.scheduler_generation!=generation or j["cancel"],timeout=min(.25,max(0,min(30,wait_timeout)-(time.monotonic()-started))))
                 else:
                     with gate:
                         with self.lock:
@@ -2037,6 +2114,9 @@ class Coordinator:
                             if j["cancel"]:raise PoolError("Cancelled",409)
                             if time.monotonic()-started>=wait_timeout:raise PoolError("Dispatch deadline elapsed",504)
                             j["state"]="dispatching"
+                            j["queue_wait_seconds"]=round(max(0,time.monotonic()-j["created"]),3)
+                            j["dispatch_attempts"]=j.get("dispatch_attempts",0)+1
+                            dispatch_started=time.monotonic()
                         try:
                             resp=self.rpc(n,{"op":"submit","protocol_version":VERSION,"capability_epoch":j["requirements"]["reserved_capability_epoch"],"id":jid,"project":project,"request":request,"principal":principal})
                         except Exception:
@@ -2046,12 +2126,15 @@ class Coordinator:
                         if isinstance(resp,dict) and set(resp)=={"accepted","reason"} and resp["accepted"] is False and isinstance(resp["reason"],str) and 0<len(resp["reason"])<=200:
                             with self.lock:
                                 n.status_revision+=1;n.reserved=None;n.last=0;j["state"]="queued"
+                                self.scheduler_changed_locked()
                             n=None;continue
                         if not isinstance(resp,dict) or set(resp)!={"accepted","state","id"} or resp["accepted"] is not True or resp["id"]!=jid or not isinstance(resp["state"],str) or resp["state"] not in {"approval","running","cancelling"}|TERMINAL:
                             uncertain=True
                             raise PoolError("Malformed worker submission acknowledgement; no automatic retry",502)
                         accepted=True
-                        with self.lock:j["state"]=resp["state"] if resp["state"] not in TERMINAL else "running"
+                        with self.lock:
+                            j["state"]=resp["state"] if resp["state"] not in TERMINAL else "running"
+                            j["dispatch_ack_seconds"]=round(max(0,time.monotonic()-dispatch_started),3)
             poll_failures=0;idle_delay=.2;idle_count=0
             while True:
                 if cancelled() or time.monotonic()-started>wait_timeout:
@@ -2165,7 +2248,10 @@ class Coordinator:
             raise
         finally:
             with self.lock:
-                if j["state"] in TERMINAL:j["finished"]=time.monotonic()
+                if j["state"] in TERMINAL:
+                    j["finished"]=time.monotonic()
+                    j["turnaround_seconds"]=round(max(0,j["finished"]-j["created"]),3)
+                self.scheduler_changed_locked()
                 self.prune_jobs_locked()
             if n:
                 # Status is re-read before scheduling again. This checks logical
@@ -2183,6 +2269,7 @@ class Coordinator:
                         # fresh status confirms the host is actually available.
                         n.health=dict(n.health,state="busy")
                     else:n.last=0;n.health={}
+                    self.scheduler_changed_locked()
                 self.wake.set()
                 if n.local_rpc is not None and (accepted or uncertain):self.ping(n)
 

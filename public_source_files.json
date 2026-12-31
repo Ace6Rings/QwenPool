@@ -55,6 +55,7 @@
     ".gitattributes",
     "test_pilot_chat.py",
     "make_pilot.py",
-    ".github/windows_fixture.py"
+    ".github/windows_fixture.py",
+    "benchmark_scheduler.py"
   ]
 }
