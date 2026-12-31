@@ -237,7 +237,7 @@ def local_url(url):
     except (ValueError,TypeError) as e: raise PoolError("Invalid inference endpoint") from e
 
 def project_name(v):
-    if not isinstance(v,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}",v): raise PoolError("Project identifier: 1â€“64 letters, numbers, dots, underscores or dashes")
+    if not isinstance(v,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}",v): raise PoolError("Project identifier: 1–64 letters, numbers, dots, underscores or dashes")
     return v
 
 def require_text(v,label,maxlen=256):
@@ -284,7 +284,7 @@ def validate_request(data):
                 if not same_effort and (type(data[k]) is not type(v) or data[k]!=v):raise PoolError("Conflicting extra_body option: "+k)
             data.setdefault(k,v)
     if "pool_purpose" in data and (not isinstance(data["pool_purpose"],str) or data["pool_purpose"] not in PURPOSES):raise PoolError("Unsupported task purpose label")
-    if "pool_session_id" in data and (not isinstance(data["pool_session_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",data["pool_session_id"])):raise PoolError("pool_session_id must be an opaque 16â€“64 character identifier")
+    if "pool_session_id" in data and (not isinstance(data["pool_session_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",data["pool_session_id"])):raise PoolError("pool_session_id must be an opaque 16–64 character identifier")
     effort=data.get("reasoning_effort","auto")
     if not isinstance(effort,str) or effort not in {"auto","off","none","low","medium","high"}:raise PoolError("Unknown reasoning effort")
     if effort=="none":data["reasoning_effort"]="off"
@@ -927,7 +927,7 @@ class Worker:
             modes=d.get("task_modes",["interactive","bulk"]);ttft=d.get("declared_ttft",1.0);memory=d.get("memory_budget_mib",0)
             qualified=d.get("critical_quality_confirmed",False);allow_auto=d.get("allow_auto_reasoning",True)
             audit_count=d.get("audit_count",self.config["audit_count"]);audit_days=d.get("audit_days",self.config["audit_days"])
-            if type(audit_count)is not int or not 10<=audit_count<=2000 or type(audit_days)is not int or not 1<=audit_days<=30:raise PoolError("Invalid metadata audit retention (10â€“2000 entries, 1â€“30 days)")
+            if type(audit_count)is not int or not 10<=audit_count<=2000 or type(audit_days)is not int or not 1<=audit_days<=30:raise PoolError("Invalid metadata audit retention (10–2000 entries, 1–30 days)")
             if type(allow_auto)is not bool or (not allow_auto and not efforts):raise PoolError("Approve the default reasoning or at least one supported effort")
             if not isinstance(modes,list) or not modes or not all(isinstance(t,str) and t in {"interactive","bulk","critical"} for t in modes):raise PoolError("Choose valid task lanes")
             if type(qualified)is not bool or ("critical" in modes and not qualified):raise PoolError("Critical lane requires explicit confirmation of an independently checked model's quality")
@@ -1491,7 +1491,7 @@ class Coordinator:
         return {k:c[k] for k in ("id","name","project","lanes","enabled","max_jobs")}
     def add_caller(self,d):
         name=require_text(d.get("name"),"authorized person's label",64);project=project_name(d.get("project"));lanes=d.get("lanes");max_jobs=d.get("max_jobs",4)
-        if type(max_jobs)is not int or not 1<=max_jobs<=16:raise PoolError("Individual job limit must be 1â€“16")
+        if type(max_jobs)is not int or not 1<=max_jobs<=16:raise PoolError("Individual job limit must be 1–16")
         if d.get("confirmed") is not True or not isinstance(lanes,list) or not 1<=len(lanes)<=3 or not all(isinstance(x,str) and x in {"bulk","interactive","critical"} for x in lanes):
             raise PoolError("Confirm this individual person's approved project and task lanes")
         lanes=list(dict.fromkeys(lanes))
@@ -1736,9 +1736,9 @@ class Coordinator:
     def set_policy(self,d):
         with self.lock:
             reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"]);interactive=d.get("interactive_admission_slots",self.config["interactive_admission_slots"])
-            if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0â€“16 jobs")
-            if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0â€“32 slots")
-            if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0â€“16")
+            if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0–16 jobs")
+            if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0–32 slots")
+            if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0–16")
             prospective=dict(self.config,reserved_critical_slots=reserve,critical_admission_slots=headroom,interactive_admission_slots=interactive)
             try:self.save(prospective)
             except (OSError,ValueError,TypeError):raise PoolError("Scheduling policy not saved; prior policy preserved",503) from None
@@ -2388,7 +2388,7 @@ def relay(args):
     sys.stdout.buffer.write(as_json(response)+b"\n");sys.stdout.buffer.flush()
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description="Qwen Pool â€” private opt-in distributed inference")
+    p=argparse.ArgumentParser(description="Qwen Pool — private opt-in distributed inference")
     sub=p.add_subparsers(dest="role",required=True)
     for role in ("worker","coordinator","relay"):
         a=sub.add_parser(role)
@@ -2397,8 +2397,8 @@ def main(argv=None):
         if role!="relay":a.add_argument("--no-browser",action="store_true")
         if role=="coordinator":a.add_argument("--admin-port",type=int,default=8764)
     args=p.parse_args(argv)
-    if not 1<=args.port<=65535:p.error("--port must be 1â€“65535")
-    if args.role=="coordinator" and (not 1<=args.admin_port<=65535 or args.admin_port==args.port):p.error("--admin-port must be 1â€“65535 and differ from --port")
+    if not 1<=args.port<=65535:p.error("--port must be 1–65535")
+    if args.role=="coordinator" and (not 1<=args.admin_port<=65535 or args.admin_port==args.port):p.error("--admin-port must be 1–65535 and differ from --port")
     if args.role=="relay":
         try:relay(args)
         except Exception as e:
