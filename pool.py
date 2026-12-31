@@ -14,6 +14,14 @@ import stat
 VERSION="0.1.6-rc2"
 SSH_AEAD_CIPHERS="chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"
 MAX_REQUEST=6*1024*1024
+# Wire size alone does not bound parsed JSON overhead or aggregate queued input.
+MAX_REQUEST_DEPTH=64
+MAX_REQUEST_STRUCTURAL_MARKS=65536
+MAX_INFLIGHT_REQUEST_BYTES=32*1024*1024
+REQUEST_CONTROL_RESERVE=1024*1024
+MAX_SMALL_CONTROL_BODY=64*1024
+_REQUEST_STRUCTURE=re.compile(br'["{}\[\],:]')
+_REQUEST_STRING_SPECIAL=re.compile(br'["\\]')
 MAX_RESULT=12*1024*1024
 MAX_EVENTS=16384
 MAX_SSE_EVENT=1024*1024
@@ -42,6 +50,42 @@ def as_json(obj): return json.dumps(obj,ensure_ascii=False,separators=(",",":"),
 def from_json(raw):
     try: return json.loads(raw.decode("utf-8"),parse_constant=lambda s: (_ for _ in ()).throw(ValueError(s)))
     except (ValueError,UnicodeError,RecursionError) as e: raise PoolError("Malformed JSON") from e
+
+def check_request_structure(raw,*,envelope=False):
+    """Bound container depth and allocation-heavy JSON structure before decoding.
+
+    This small lexical pass is not the JSON parser. Quoted text (including
+    escaped quotes and backslashes) does not count toward structural bounds.
+    The normal JSON parser still enforces the complete JSON grammar.
+    """
+    # RPC wraps a validated inference request in a small metadata object.
+    # Give the wire envelope a little extra room, but keep a strict payload
+    # limit in validate_request independently at both admission boundaries.
+    depth_limit=MAX_REQUEST_DEPTH+(2 if envelope else 0)
+    marks_limit=MAX_REQUEST_STRUCTURAL_MARKS+(128 if envelope else 0)
+    depth=marks=pos=0
+    while (m:=_REQUEST_STRUCTURE.search(raw,pos)) is not None:
+        pos=m.end();ch=m.group()
+        if ch==b'"':
+            # Skip a quoted string in C-regex-sized chunks rather than loop
+            # over every prompt byte. Each escape consumes the next byte.
+            while (q:=_REQUEST_STRING_SPECIAL.search(raw,pos)) is not None:
+                pos=q.end()
+                if q.group()==b'"':break
+                pos+=1
+            else:raise PoolError("Malformed JSON")
+        elif ch in (b'{',b'['):
+            depth+=1;marks+=1
+            if depth>depth_limit:raise PoolError("Request JSON nesting exceeds limit",413)
+        elif ch in (b'}',b']'):
+            depth-=1
+            if depth<0:raise PoolError("Malformed JSON")
+        else:marks+=1
+        if marks>marks_limit:raise PoolError("Request JSON structure exceeds limit",413)
+
+def from_request_json(raw,*,envelope=False):
+    check_request_structure(raw,envelope=envelope)
+    return from_json(raw)
 
 class StateSecurityError(OSError): pass
 
@@ -246,9 +290,11 @@ def require_text(v,label,maxlen=256):
 
 def validate_request(data):
     if not isinstance(data,dict):raise PoolError("Request must be a JSON object")
-    try:size=len(as_json(data))
+    try:raw=as_json(data)
     except (ValueError,TypeError,UnicodeError,RecursionError):raise PoolError("Invalid request JSON") from None
-    if size>MAX_REQUEST:raise PoolError("Request too large",413)
+    if len(raw)>MAX_REQUEST:raise PoolError("Request too large",413)
+    check_request_structure(raw)
+    del raw
     data=dict(data)
     if not isinstance(data.get("model"),str) or not (data["model"] in {"qwenpool/auto","auto","qwenpool-auto"} or re.fullmatch(r"qwenpool/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}",data["model"])): raise PoolError("Unknown pooled model")
     slug=model_slug(data["model"]);alias=alias_for(data["model"])
@@ -546,37 +592,45 @@ def backend_idle(mode,config,deadline):
         if config["model"]!="synthetic-demo" or config["local_api_key"]:
             raise Undispatched("Synthetic mode requires synthetic-demo with no local key",409)
         target="/qwenpool/demo-idle";nonce=secrets.token_hex(24);headers["X-Demo-Nonce"]=nonce
-    elif mode=="llama-slots":
+    elif mode in {"llama-slots","llama-slots-strict"}:
         if not config["local_api_key"].strip():
             raise Undispatched("Dedicated llama.cpp mode requires a local server API key",409)
         target="/slots";headers["Authorization"]="Bearer "+config["local_api_key"]
     else:raise Undispatched("Unknown host release mode",409)
     end=min(deadline,time.monotonic()+2.0)
-    if time.monotonic()>=end:raise PoolError("Idle check deadline elapsed",504)
-    conn=http.client.HTTPConnection(host,port,timeout=max(.001,end-time.monotonic()))
-    guard=None;abort=None
-    try:
-        conn.connect();abort=conn.sock.dup()
-        def interrupt():
-            try:abort.shutdown(socket.SHUT_RDWR)
-            except OSError:pass
-        guard=threading.Timer(max(.001,end-time.monotonic()),interrupt);guard.daemon=True;guard.start()
-        conn.request("GET",target,headers=headers)
-        with conn.getresponse() as res:
-            if res.status!=200 or res.getheader("Content-Type","").split(";")[0].strip().lower()!="application/json":
-                raise PoolError("Dedicated backend does not support idle verification",503)
-            raw=res.read(262145)
-            if len(raw)>262144 or res.length not in (None,0) or time.monotonic()>=end:
-                raise PoolError("Incomplete or oversized idle response",503)
-            def unique(pairs):
-                obj=dict(pairs)
-                if len(obj)!=len(pairs):raise ValueError("Ambiguous slot metadata")
-                return obj
-            data=json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=lambda _:None)
-    finally:
-        if guard:guard.cancel();guard.join(timeout=1)
-        conn.close()
-        if abort:abort.close()
+    def read_probe(path):
+        # Both strict metadata probes share the same absolute wall deadline.
+        if time.monotonic()>=end:raise PoolError("Idle check deadline elapsed",504)
+        conn=http.client.HTTPConnection(host,port,timeout=max(.001,end-time.monotonic()))
+        guard=None;abort=None
+        try:
+            conn.connect();abort=conn.sock.dup()
+            def interrupt():
+                try:abort.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+            guard=threading.Timer(max(.001,end-time.monotonic()),interrupt);guard.daemon=True;guard.start()
+            conn.request("GET",path,headers=headers)
+            with conn.getresponse() as res:
+                if res.status!=200 or res.getheader("Content-Type","").split(";")[0].strip().lower()!="application/json":
+                    raise PoolError("Dedicated backend does not support idle verification",503)
+                raw=res.read(262145)
+                if len(raw)>262144 or res.length not in (None,0) or time.monotonic()>=end:
+                    raise PoolError("Incomplete or oversized idle response",503)
+                def unique(pairs):
+                    obj=dict(pairs)
+                    if len(obj)!=len(pairs):raise ValueError("Ambiguous backend metadata")
+                    return obj
+                return json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=lambda _:None)
+        finally:
+            if guard:guard.cancel();guard.join(timeout=1)
+            conn.close()
+            if abort:abort.close()
+    if mode=="llama-slots-strict":
+        models=read_probe("/v1/models")
+        entries=models.get("data") if isinstance(models,dict) else None
+        if not isinstance(entries,list) or len(entries)!=1 or not isinstance(entries[0],dict) or entries[0].get("id")!=config["model"]:
+            raise PoolError("Dedicated backend model identity does not match host configuration",503)
+    data=read_probe(target)
     if mode=="synthetic":
         if data!={"fixture":"qwenpool-stateless-v1","nonce":nonce}:raise PoolError("Wrong demo fixture",503)
         return ("synthetic",)
@@ -586,6 +640,11 @@ def backend_idle(mode,config,deadline):
         if not isinstance(slot,dict) or type(slot.get("id")) is not int or slot["id"]<0 or slot["id"] in ids or slot.get("is_processing") is not False:
             raise PoolError("Dedicated server busy or slot metadata unavailable",503)
         ids.add(slot["id"])
+    if mode=="llama-slots-strict":
+        context=config.get("context")
+        if type(context) is not int or context<1 or any(type(slot.get("n_ctx")) is not int or slot["n_ctx"]<context for slot in data):
+            raise PoolError("Dedicated backend slot context does not meet host configuration",503)
+        return ("llama-slots-strict",config["model"],tuple(sorted((slot["id"],slot["n_ctx"]) for slot in data)))
     return tuple(sorted(ids))
 
 def sanitize_events(events):
@@ -639,7 +698,7 @@ class WJob:
 class Worker:
     def __init__(self,root:Path,port:int,backend=None):
         self.release_mode=os.environ.get("QWENPOOL_RELEASE_MODE","disabled") if backend is None else "disabled"
-        if self.release_mode not in {"disabled","synthetic","llama-slots"}:raise PoolError("Unknown worker release mode")
+        if self.release_mode not in {"disabled","synthetic","llama-slots","llama-slots-strict"}:raise PoolError("Unknown worker release mode")
         root=Path(root);private_dir(root);self.state_identity=directory_identity(root)
         self._state_owner=WorkerStateOwner(root) if backend is None else None # injected backend fixtures only
         self.root=root; self.port=port; self.lock=threading.RLock();self.dispatch_lock=threading.Lock();self.poll_egress_lock=threading.Lock(); self.ui=secrets.token_urlsafe(32); self.session_until=0; self.paused=True; self.jobs={}; self.active=None; self.backend=backend or self.infer;self.native_backend=backend is None; self.observed_tps=None;self.observed_ttft=None;self.observed_decode_tps=None;self.observed_prompt_tokens=None
@@ -2145,12 +2204,25 @@ class PoolHTTP(ThreadingHTTPServer):
     def __init__(self,port,app,mode):
         if type(port)is not int or not 0<=port<=65535:raise PoolError("Invalid listener port")
         self.app=app;self.mode=mode;self.connections=threading.BoundedSemaphore(96)
+        self.request_bytes_lock=threading.Lock();self.request_bytes=0
         self.failed_auth_lock=threading.Lock();self.failed_auth_budget=20.0;self.failed_auth_time=time.monotonic()
         super().__init__(("127.0.0.1",port),Handler)
         if mode=="worker":app.start_maintenance()
     def server_close(self):
         if self.mode=="worker":self.app.stop_maintenance()
         super().server_close()
+    def reserve_request_body(self,size,small_control=False):
+        # Reserve declared bytes before reading/decoding and retain until the
+        # handler finishes, including time spent queued in the coordinator.
+        # Small control operations have separate byte headroom; the existing
+        # connection bound still applies (this is not a priority guarantee).
+        limit=MAX_INFLIGHT_REQUEST_BYTES
+        if small_control and size<=MAX_SMALL_CONTROL_BODY:limit+=REQUEST_CONTROL_RESERVE
+        with self.request_bytes_lock:
+            if self.request_bytes+size>limit:raise PoolError("Request body capacity temporarily full",429)
+            self.request_bytes+=size
+    def release_request_body(self,size):
+        with self.request_bytes_lock:self.request_bytes-=size
     def denied_auth(self):
         # All clients arrive from loopback. Limit repeated failed responses,
         # never lock out or delay valid credentials due to another caller.
@@ -2187,11 +2259,15 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         # One HTTP message per connection; absolute header deadline even when
         # a client trickles bytes below the per-recv socket timeout.
-        self.close_connection=True
+        self.close_connection=True;self.reserved_body_size=0
         self.arm_request_timer(self.server.header_deadline)
         try:self.handle_one_request()
         except (BrokenPipeError,ConnectionResetError,TimeoutError,OSError):pass
-        finally:self.stop_request_timer();self.close_connection=True
+        finally:
+            self.stop_request_timer();self.close_connection=True
+            if self.reserved_body_size:
+                self.server.release_request_body(self.reserved_body_size)
+                self.reserved_body_size=0
     def handle_expect_100(self):
         # This API does not need Expect negotiation. Never emit unauthenticated
         # 100 Continue or hold a slot while waiting for an unvalidated body.
@@ -2217,11 +2293,18 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[0-9]{1,8}",value):raise PoolError("Content-Length must be decimal digits")
         n=int(value)
         if not 1<=n<=MAX_REQUEST+4096:raise PoolError("Invalid request size",413)
+        path=urllib.parse.urlsplit(self.path).path
+        # The gateway's inference path never uses the extra control reserve.
+        # Worker RPC operation is inside the JSON, so only small RPC bodies
+        # are eligible; this accommodates status/poll/cancel.
+        control=self.server.mode!="gateway" or path=="/api/cancel"
+        self.server.reserve_request_body(n,small_control=control)
+        self.reserved_body_size=n
         self.connection.settimeout(self.server.body_deadline);self.arm_request_timer(self.server.body_deadline)
         try:raw=self.rfile.read(n)
         finally:self.stop_request_timer();self.connection.settimeout(60)
         if len(raw)!=n:raise PoolError("Incomplete request")
-        return from_json(raw)
+        return from_request_json(raw,envelope=self.server.mode=="worker" and path=="/rpc")
     def bounded_write(self,writer,seconds=5.0):
         # Wall-clock watchdog on an owned duplicate, not just a socket
         # inactivity timeout. No broad/global state lock is added here.
@@ -2301,7 +2384,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.headers_valid() or not self.allowed_host() or not self.origin_ok():raise PoolError("Invalid loopback host, origin or duplicate headers",403)
             if not re.fullmatch(r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?',self.headers.get("Content-Type","").strip(),re.I):raise PoolError("JSON content type required",415)
             if mode=="gateway":
-                project,epoch=self.gateway_auth(with_epoch=True);d=self.read_body()
+                project,epoch=self.gateway_auth(with_epoch=True)
+                if path not in {"/api/cancel","/v1/chat/completions"}:raise PoolError("Not found",404)
+                d=self.read_body()
                 if path=="/api/cancel":
                     jid=uuidstr(d.get("id"))
                     with app.lock:
@@ -2309,7 +2394,6 @@ class Handler(BaseHTTPRequestHandler):
                         app.check_grant(project,epoch)
                         if not j or j["project"]!=project or j.get("caller_id")!=epoch.caller_id:raise PoolError("Job unavailable",404)
                     self.respond(app.cancel(jid,grant_epoch=epoch));return
-                if path!="/v1/chat/completions":raise PoolError("Not found",404)
                 d=validate_request(d)
                 with app.lock:app.check_grant(project,epoch,lane_for(d["model"]))
                 if not d.get("stream"):
@@ -2391,7 +2475,7 @@ def relay(args):
     cfg=from_json(read_private(root/"worker.json"))
     raw=sys.stdin.buffer.read(MAX_REQUEST+4097)
     if len(raw)>MAX_REQUEST+4096:raise PoolError("RPC size exceeds limit")
-    data=from_json(raw)
+    data=from_request_json(raw,envelope=True)
     if not isinstance(data,dict) or data.get("op") not in {"status","submit","poll","cancel"}:raise PoolError("Unsupported operation")
     response=request_loopback(args.port,"/rpc",cfg["secret"],data)
     sys.stdout.buffer.write(as_json(response)+b"\n");sys.stdout.buffer.flush()

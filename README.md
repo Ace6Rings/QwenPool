@@ -137,6 +137,41 @@ model, lane, caller and release restrictions remain in force. On rejection,
 the orchestrator should produce a smaller complete task packet instead of
 dropping requirements or retrying the same request automatically.
 
+### Request memory and dedicated backend checks
+
+Authenticated HTTP listeners reserve the declared body size **before**
+reading/decoding JSON and release it when that connection finishes, including
+coordinator queue time. Each listener has a 32 MiB aggregate reservation;
+small control bodies (up to 64 KiB) may use an additional 1 MiB so an ordinary
+gateway inference request cannot consume the entire byte budget. The existing
+96-connection, individual caller/job limits, 6 MiB inference payload cap and
+timeouts remain independently enforced. Capacity exhaustion returns HTTP 429
+without eviction or automatic retry. This is wire-byte admission, not an
+exact process RSS/GPU cap or a guarantee of control-connection priority.
+
+The inference JSON payload is limited to 64 container nesting levels and
+65,536 allocation-related structural marks before normal decoding; braces,
+commas and escaped quotes inside text strings do not count. A small bounded RPC
+envelope allowance preserves the same payload limit at gateway and worker.
+Exceeding these limits returns HTTP 413; malformed JSON is still rejected by the
+normal parser. Trusted in-process submissions validate the same payload limits.
+
+For a dedicated, keyed, local llama.cpp-compatible worker, optionally select
+`python -B pilot.py worker --strict-metadata` (or set the host process's
+`QWENPOOL_RELEASE_MODE=llama-slots-strict` for the ordinary worker entrypoint).
+This verifies a single exact host-configured model ID from `/v1/models` and
+requires the full `/slots` inventory to be idle, with reported integer
+`n_ctx` at least the host's approved context **per slot**. It requires the
+same slot IDs and context sizes before dispatch and after a clean terminal
+response. Missing/changed metadata fails closed: no POST if preflight fails,
+and the existing execution marker/recovery quarantine remains if release
+cannot be verified. Both probes share the existing bounded idle-check
+deadline. Older dedicated backends may still use the existing `llama-slots`
+mode deliberately; it only verifies idle IDs, not model/context identity.
+These are trusted-server metadata observations, not GPU attestation or proof
+against a separately running client. Never share a dedicated backend with other
+inference clients; the worker still leases **one** job at a time.
+
 ## T3 Code / OpenCode
 
 The gateway provides local OpenAI-compatible GET /v1/models and POST /v1/chat/completions, streaming SSE/non-stream and validated tool schemas/tool-call fragments. Tokens are individual, project and lane scoped. The worker predicts tool calls; actual agent tools/edits run on the caller machine under its approval settings. Sender is responsible for ensuring tool schemas, prompts and tool results contain only authorized project context. This app never synchronizes a repository, reads arbitrary local files, or runs caller-provided shell commands.

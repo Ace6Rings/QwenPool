@@ -4,6 +4,7 @@
 import http.client,json,sys,tempfile,threading,time,unittest,uuid
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from unittest.mock import patch
 import pool
 from test_pool import worker_config,request,test_rpc,fixture_remember,wait,call_http,server
 from test_fleet import Fleet
@@ -61,6 +62,36 @@ class RuntimeNext(unittest.TestCase):
   with self.assertRaises(pool.PoolError):pool.validate_request(dict(base,pool_input_budget=budget,response_format={"type":"json_schema","json_schema":{"name":"x","schema":{"description":"x"*1500}}}))
   unicode_req=request(messages=[{"role":"user","content":"Ω"*900}])
   with self.assertRaises(pool.PoolError):pool.validate_request(dict(unicode_req,pool_input_budget=budget))
+ def test_request_structure_guard_counts_only_unquoted_json(self):
+  punctuation='{}[],: " \\ Ω '*1000
+  req=request(messages=[{"role":"user","content":punctuation}])
+  with patch.object(pool,"MAX_REQUEST_STRUCTURAL_MARKS",32):
+   self.assertEqual(pool.from_request_json(pool.as_json(req)),req)
+   self.assertEqual(pool.validate_request(req)["messages"],req["messages"])
+  deeply_nested=b'['*(pool.MAX_REQUEST_DEPTH+3)+b'0'+b']'*(pool.MAX_REQUEST_DEPTH+3)
+  broad=b'['+b'0,'*(pool.MAX_REQUEST_STRUCTURAL_MARKS+129)+b'0]'
+  # Refuse before allocation-heavy standard JSON decode.
+  with patch.object(pool,"from_json",side_effect=AssertionError("decoder called")):
+   for raw in (deeply_nested,broad):
+    with self.subTest(size=len(raw)),self.assertRaises(pool.PoolError) as caught:
+     pool.from_request_json(raw)
+    self.assertEqual(caught.exception.status,413)
+  # The exact payload boundary is accepted through a small RPC envelope,
+  # while the normal payload parser rejects that same extra nesting.
+  at_depth=b'['*pool.MAX_REQUEST_DEPTH+b'0'+b']'*pool.MAX_REQUEST_DEPTH
+  self.assertIsInstance(pool.from_request_json(at_depth),list)
+  wrapped=b'{"request":'+at_depth+b'}'
+  with self.assertRaises(pool.PoolError) as caught:pool.from_request_json(wrapped)
+  self.assertEqual(caught.exception.status,413)
+  self.assertIn("request",pool.from_request_json(wrapped,envelope=True))
+  for raw in (b'{"broken":"unterminated',b'{"broken":[1,2}',b'{"x":"invalid\\q"}'):
+   with self.subTest(raw=raw),self.assertRaises(pool.PoolError):pool.from_request_json(raw)
+  req=request(response_format={"type":"json_schema","json_schema":{"schema":{}}})
+  target=req["response_format"]["json_schema"]["schema"]
+  for _ in range(pool.MAX_REQUEST_DEPTH):
+   target["nested"]={};target=target["nested"]
+  with self.assertRaises(pool.PoolError) as caught:pool.validate_request(req)
+  self.assertEqual(caught.exception.status,413)
  def test_expired_pending_cannot_launch(self):
   with tempfile.TemporaryDirectory() as td:
    called=threading.Event();w=pool.Worker(Path(td),0,backend=lambda *_:called.set())

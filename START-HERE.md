@@ -43,6 +43,8 @@ The app does not create a tailnet or enroll devices. Keep your deny-by-default p
 
 For a separately approved trial use choice 4 with an already running, dedicated, keyed llama.cpp-compatible server that supports a complete JSON /slots inventory. Configure its loopback /v1 address, exact model ID, a distinct alias, actual limits and its local server key on the host only. Keep other clients off this engine. Never reuse a caller key. Start with per-job review and synthetic messages.
 
+Prefer the stricter opt-in launcher `python -B -X utf8 pilot.py worker --strict-metadata` when the dedicated server also exposes authenticated `/v1/models` and integer per-slot `n_ctx` in `/slots`. The sole reported model ID must exactly match host settings; all idle slots must meet the approved context, with the same IDs/contexts at release. Missing or changed metadata blocks dispatch or leaves recovery quarantined. This mode is not hardware attestation and does not permit shared GPU clients.
+
 The worker checks all reported slots before dispatch and after a clean reply. The server is trusted to report accurately. This is not a hardware release guarantee. Generic OpenAI-compatible endpoints and Swift/PolyStrata have not been qualified for this mode. If the worker pauses, inspect the endpoint, server credentials and slot support locally. If quarantined, stop dispatch, retain recovery files and have the owner investigate the backend. Never clear a marker, switch state folders or force a retry to bypass quarantine. A lost connection can leave the model working.
 
 ## For maintainers

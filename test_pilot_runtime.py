@@ -12,6 +12,12 @@ from test_pool import request,test_rpc as rpc,wait,worker_config
 
 class SlotsFixture(DemoHandler):
     def do_GET(self):
+        if self.path=="/v1/models" and self.headers.get("Authorization")=="Bearer test-only":
+            self.server.model_probes+=1
+            if self.server.model_probes==2:
+                self.server.model_after.set()
+                self.server.model_ready.wait(4)
+            return self.out(200,self.server.models)
         if self.path!="/slots" or self.headers.get("Authorization")!="Bearer test-only":
             return self.out(403,b"{}")
         self.server.probes+=1
@@ -29,10 +35,12 @@ class Pilot(unittest.TestCase):
     def start(self,mode="llama-slots",handler=SlotsFixture,key="test-only"):
         tmp=tempfile.TemporaryDirectory(dir=Path.cwd());self.addCleanup(tmp.cleanup)
         h=ThreadingHTTPServer(("127.0.0.1",0),handler)
-        h.probes=h.posts=0;h.slots=b'[{"id":0,"is_processing":false}]'
+        h.probes=h.posts=h.model_probes=0;h.slots=b'[{"id":0,"is_processing":false,"n_ctx":65536}]'
+        h.models=b'{"data":[{"id":"synthetic-demo"}]}'
         h.after=threading.Event();h.ready=threading.Event();h.ready.set()
+        h.model_after=threading.Event();h.model_ready=threading.Event();h.model_ready.set()
         threading.Thread(target=h.serve_forever,args=(.03,),daemon=True).start()
-        self.addCleanup(h.server_close);self.addCleanup(h.shutdown);self.addCleanup(h.ready.set)
+        self.addCleanup(h.server_close);self.addCleanup(h.shutdown);self.addCleanup(h.ready.set);self.addCleanup(h.model_ready.set)
         with patch.dict(os.environ,QWENPOOL_RELEASE_MODE=mode):
             w=pool.Worker(Path(tmp.name),0)
         self.addCleanup(w._state_owner.close)
@@ -58,6 +66,39 @@ class Pilot(unittest.TestCase):
                     self.assertEqual(job.execution_state,"RELEASE_VERIFIED")
                     self.assertFalse(w.execution_path.exists());self.assertTrue(w.status()["accepting"])
                 if mode=="llama-slots":self.assertEqual((h.probes,h.posts),(4,2))
+
+    def test_strict_metadata_preflight_and_inventory(self):
+        w,h=self.start("llama-slots-strict")
+        job=self.submit(w)
+        self.assertEqual(job.execution_state,"RELEASE_VERIFIED")
+        self.assertEqual((h.probes,h.model_probes,h.posts),(2,2,1))
+        for models,slots in (
+            (b'{"data":[{"id":"wrong"}]}',h.slots),
+            (b'{"data":[{"id":"synthetic-demo"},{"id":"other"}]}',h.slots),
+            (h.models,b'[{"id":0,"is_processing":false}]'),
+            (h.models,b'[{"id":0,"is_processing":false,"n_ctx":4096}]'),
+            (h.models,b'[{"id":0,"is_processing":false,"n_ctx":true}]'),
+        ):
+            with self.subTest(models=models,slots=slots):
+                worker,fixture=self.start("llama-slots-strict");fixture.models=models;fixture.slots=slots
+                self.assertEqual(self.submit(worker).execution_state,"UNSENT")
+                self.assertEqual(fixture.posts,0);self.assertTrue(worker.paused)
+                self.assertFalse(worker.execution_path.exists())
+
+    def test_strict_context_change_blocks_release(self):
+        w,h=self.start("llama-slots-strict");h.ready.clear()
+        j=self.submit(w,block=False);self.assertTrue(h.after.wait(4))
+        h.slots=b'[{"id":0,"is_processing":false,"n_ctx":131072}]';h.ready.set()
+        wait(lambda:j.state in pool.TERMINAL)
+        self.assertTrue(w.paused);self.assertTrue(w.execution_path.exists())
+        self.assertNotEqual(j.execution_state,"RELEASE_VERIFIED")
+    def test_strict_model_change_blocks_release(self):
+        w,h=self.start("llama-slots-strict");h.model_ready.clear()
+        j=self.submit(w,block=False);self.assertTrue(h.model_after.wait(4))
+        h.models=b'{"data":[{"id":"different-model"}]}';h.model_ready.set()
+        wait(lambda:j.state in pool.TERMINAL)
+        self.assertTrue(w.paused);self.assertTrue(w.execution_path.exists())
+        self.assertNotEqual(j.execution_state,"RELEASE_VERIFIED")
 
     def test_unverified_preflight_never_posts(self):
         for raw in (b'[]',b'[{"id":0,"is_processing":true}]',
