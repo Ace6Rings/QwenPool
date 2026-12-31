@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""Deterministic 4–8-worker synthetic fleet and heterogeneous routing tests."""
+"""Deterministic 4â€“8-worker synthetic fleet and heterogeneous routing tests."""
 import concurrent.futures, json, tempfile, threading, time, unittest, uuid
 from pathlib import Path
 import pool
@@ -48,6 +48,9 @@ class Fleet:
         for gate in self.gates.values():gate.set()
         self.c.close()
         for s in self.servers:s.shutdown();s.server_close()
+        # Backend completion, including audit persistence, can follow cancellation.
+        for w in self.workers.values():
+            wait(lambda: w.status()["active"] is None, 12)
         self.temp.cleanup()
     def job(self,model,task,project="fixture",**kwargs):
         req=request("qwenpool/"+model,**kwargs);req["messages"][-1]["content"]=task
@@ -146,7 +149,11 @@ class FleetSuite(unittest.TestCase):
         f.c.ping(f.nodes["broken"]);f.job("auto","fallback-next",max_tokens=16);self.assertEqual(f.got("fallback-next")[0],"fallback")
         f.workers["broken"].resume({"session":True,"minutes":1,"approve_all":True});f.c.ping(f.nodes["broken"])
         f.job("auto","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
-        n.local_rpc=original;f.c.ping(n);f.job("auto","restored-link",max_tokens=16);self.assertEqual(f.got("restored-link")[0],"offline")
+        n.local_rpc=original;f.c.ping(n)
+        wait(lambda: f.c.status(n)=="online")
+        # Route explicitly to the newly restored host. Other peers have live
+        # latency estimates by now and can legitimately win automatic routing.
+        f.job("offline","restored-link",max_tokens=16);self.assertEqual(f.got("restored-link")[0],"offline")
         f.job("auto","other-project",project="other",max_tokens=16);self.assertEqual(f.got("other-project")[0],"peerOther")
         f.c.ping(f.nodes["peerOther"]) # refresh after completion invalidates stale health; deterministic fixture
         gw=server(f.c,"gateway");f.servers.append(gw)

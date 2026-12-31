@@ -54,6 +54,7 @@
     "START-HERE.md",
     ".gitattributes",
     "test_pilot_chat.py",
-    "make_pilot.py"
+    "make_pilot.py",
+    ".github/windows_fixture.py"
   ]
 }
