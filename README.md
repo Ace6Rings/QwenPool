@@ -5,7 +5,7 @@ Share a local AI model with approved friends. Each host controls which requests 
 
 ## Try QwenPool on one Windows PC
 
-[**Download QwenPool-0.1.6-rc1.zip**](https://github.com/Ace6Rings/QwenPool/releases/download/v0.1.6-rc1/QwenPool-0.1.6-rc1.zip) · [Python for Windows](https://www.python.org/downloads/windows/) · [Full setup guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc1/START-HERE.md)
+[**Download QwenPool-0.1.6-rc2.zip**](https://github.com/Ace6Rings/QwenPool/releases/download/v0.1.6-rc2/QwenPool-0.1.6-rc2.zip) · [Python for Windows](https://www.python.org/downloads/windows/) · [Full setup guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc2/START-HERE.md)
 
 You need **Windows and Python 3.10 or newer**. The demo simulates a model on your PC. You can try both sides without a GPU, a model download, a second computer or a VPN.
 
@@ -21,16 +21,16 @@ You should see **“Synthetic quickstart passed. No real model ran.”** Press E
 
 ### Testing with friends
 
-Have each friend pass the local demo first. The [multi-PC guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc1/START-HERE.md#persistent-test-with-a-coordinator-and-a-worker) covers the private coordinator, host consent and individual caller tokens. Joining the network alone does not grant access. Keep dashboard and model ports private.
+Have each friend pass the local demo first. The [multi-PC guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc2/START-HERE.md#persistent-test-with-a-coordinator-and-a-worker) covers the private coordinator, host consent and individual caller tokens. Joining the network alone does not grant access. Keep dashboard and model ports private.
 
 This prerelease is for synthetic testing. Real Swift/Basalt inference, physical GPU release and cross-machine pairing still need verification. Use the named ZIP above for the tested build.
 
 <details>
 <summary>Archived 0.1.5 technical reference and SSH relay format</summary>
 
-# QwenPool 0.1.6-rc1 | Historical reference below
+# QwenPool 0.1.6-rc2 | Historical reference below
 
-**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC1.
+**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC2.
 
 ---
 

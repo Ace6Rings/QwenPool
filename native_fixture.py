@@ -20,7 +20,7 @@ def api(port,method,path,data=None,**kw):
     return json.loads(body)
 def main():
     p=argparse.ArgumentParser();p.add_argument('exe');a=p.parse_args();exe=Path(a.exe).resolve()
-    assert subprocess.check_output([str(exe),'--version'],text=True).strip()=='Qwen Pool 0.1.6-rc1'
+    assert subprocess.check_output([str(exe),'--version'],text=True).strip()=='Qwen Pool 0.1.6-rc2'
     with tempfile.TemporaryDirectory(prefix='pool-native-fixture-') as tmp:
         root=Path(tmp); procs=[]; dp,wp,gp,ap=[newport() for _ in range(4)]
         def launch(*args,owner=False):

@@ -50,6 +50,7 @@ class Fleet:
         for s in self.servers:s.shutdown();s.server_close()
         # Backend completion, including audit persistence, can follow cancellation.
         for w in self.workers.values():
+            w.pause()  # Decline any outstanding manual approval before teardown.
             wait(lambda: w.status()["active"] is None, 12)
         self.temp.cleanup()
     def job(self,model,task,project="fixture",**kwargs):

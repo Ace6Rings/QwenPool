@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 import stat
 
-VERSION="0.1.6-rc1"
+VERSION="0.1.6-rc2"
 SSH_AEAD_CIPHERS="chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com"
 MAX_REQUEST=6*1024*1024
 MAX_RESULT=12*1024*1024
@@ -102,7 +102,7 @@ def windows_private_acl(path):
         _fields_=[("count",D),("bytes_used",D),("bytes_free",D)]
     class AceHeader(c.Structure):
         _fields_=[("type",c.c_ubyte),("flags",c.c_ubyte),("size",c.c_ushort)]
-    token=w.HANDLE();sd=P();owner=P();dacl=P();system=P();admins=P()
+    token=w.HANDLE();sd=P();owner=P();dacl=P();system=P();admins=P();owner_rights=P()
     try:
         vol=c.create_unicode_buffer(32768);fs=c.create_unicode_buffer(32);flags=D()
         if not get_volume(str(path),vol,len(vol)) or drive_type(vol.value)!=3 or not volume_info(vol.value,None,0,None,None,c.byref(flags),fs,len(fs)) or fs.value.upper()!="NTFS" or not flags.value&0x8:
@@ -116,6 +116,10 @@ def windows_private_acl(path):
         if not current or not valid_sid(current):raise StateSecurityError("Invalid Windows account SID")
         if named(str(path),1,0x1|0x4,c.byref(owner),None,c.byref(dacl),None,c.byref(sd))!=0 or not owner or not dacl or not valid_sid(owner) or not equal(owner,current):
             raise StateSecurityError("State owner or DACL is not verified as the current Windows account")
+        # CPython 3.12+ uses OWNER RIGHTS for private directories. Only
+        # accept it after verifying that this account owns the exact object.
+        if not convert("S-1-3-4",c.byref(owner_rights)):
+            raise StateSecurityError("Unable to verify Windows owner rights SID")
         if not convert("S-1-5-18",c.byref(system)) or not convert("S-1-5-32-544",c.byref(admins)):
             raise StateSecurityError("Unable to verify Windows system/admin SIDs")
         info=AclSize()
@@ -130,10 +134,10 @@ def windows_private_acl(path):
             if h.type not in (0,1) or h.size<20:raise StateSecurityError("Unsupported Windows state ACL entry")
             sid=P(ace.value+8)
             if not valid_sid(sid):raise StateSecurityError("Invalid Windows state ACL SID")
-            if h.type==0 and not any(equal(sid,who) for who in (current,system,admins)):
+            if h.type==0 and not any(equal(sid,who) for who in (current,system,admins,owner_rights)):
                 raise StateSecurityError("State ACL grants access to another account/group; choose a private account folder")
     finally:
-        for p in (sd,system,admins):
+        for p in (sd,system,admins,owner_rights):
             if p:localfree(p)
         if token:close(token)
 
@@ -233,7 +237,7 @@ def local_url(url):
     except (ValueError,TypeError) as e: raise PoolError("Invalid inference endpoint") from e
 
 def project_name(v):
-    if not isinstance(v,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}",v): raise PoolError("Project identifier: 1–64 letters, numbers, dots, underscores or dashes")
+    if not isinstance(v,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}",v): raise PoolError("Project identifier: 1â€“64 letters, numbers, dots, underscores or dashes")
     return v
 
 def require_text(v,label,maxlen=256):
@@ -280,7 +284,7 @@ def validate_request(data):
                 if not same_effort and (type(data[k]) is not type(v) or data[k]!=v):raise PoolError("Conflicting extra_body option: "+k)
             data.setdefault(k,v)
     if "pool_purpose" in data and (not isinstance(data["pool_purpose"],str) or data["pool_purpose"] not in PURPOSES):raise PoolError("Unsupported task purpose label")
-    if "pool_session_id" in data and (not isinstance(data["pool_session_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",data["pool_session_id"])):raise PoolError("pool_session_id must be an opaque 16–64 character identifier")
+    if "pool_session_id" in data and (not isinstance(data["pool_session_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",data["pool_session_id"])):raise PoolError("pool_session_id must be an opaque 16â€“64 character identifier")
     effort=data.get("reasoning_effort","auto")
     if not isinstance(effort,str) or effort not in {"auto","off","none","low","medium","high"}:raise PoolError("Unknown reasoning effort")
     if effort=="none":data["reasoning_effort"]="off"
@@ -923,7 +927,7 @@ class Worker:
             modes=d.get("task_modes",["interactive","bulk"]);ttft=d.get("declared_ttft",1.0);memory=d.get("memory_budget_mib",0)
             qualified=d.get("critical_quality_confirmed",False);allow_auto=d.get("allow_auto_reasoning",True)
             audit_count=d.get("audit_count",self.config["audit_count"]);audit_days=d.get("audit_days",self.config["audit_days"])
-            if type(audit_count)is not int or not 10<=audit_count<=2000 or type(audit_days)is not int or not 1<=audit_days<=30:raise PoolError("Invalid metadata audit retention (10–2000 entries, 1–30 days)")
+            if type(audit_count)is not int or not 10<=audit_count<=2000 or type(audit_days)is not int or not 1<=audit_days<=30:raise PoolError("Invalid metadata audit retention (10â€“2000 entries, 1â€“30 days)")
             if type(allow_auto)is not bool or (not allow_auto and not efforts):raise PoolError("Approve the default reasoning or at least one supported effort")
             if not isinstance(modes,list) or not modes or not all(isinstance(t,str) and t in {"interactive","bulk","critical"} for t in modes):raise PoolError("Choose valid task lanes")
             if type(qualified)is not bool or ("critical" in modes and not qualified):raise PoolError("Critical lane requires explicit confirmation of an independently checked model's quality")
@@ -1487,7 +1491,7 @@ class Coordinator:
         return {k:c[k] for k in ("id","name","project","lanes","enabled","max_jobs")}
     def add_caller(self,d):
         name=require_text(d.get("name"),"authorized person's label",64);project=project_name(d.get("project"));lanes=d.get("lanes");max_jobs=d.get("max_jobs",4)
-        if type(max_jobs)is not int or not 1<=max_jobs<=16:raise PoolError("Individual job limit must be 1–16")
+        if type(max_jobs)is not int or not 1<=max_jobs<=16:raise PoolError("Individual job limit must be 1â€“16")
         if d.get("confirmed") is not True or not isinstance(lanes,list) or not 1<=len(lanes)<=3 or not all(isinstance(x,str) and x in {"bulk","interactive","critical"} for x in lanes):
             raise PoolError("Confirm this individual person's approved project and task lanes")
         lanes=list(dict.fromkeys(lanes))
@@ -1732,9 +1736,9 @@ class Coordinator:
     def set_policy(self,d):
         with self.lock:
             reserve=d.get("reserved_critical_slots");headroom=d.get("critical_admission_slots",self.config["critical_admission_slots"]);interactive=d.get("interactive_admission_slots",self.config["interactive_admission_slots"])
-            if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0–16 jobs")
-            if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0–32 slots")
-            if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0–16")
+            if type(headroom)is not int or not 0<=headroom<=16:raise PoolError("Critical admission headroom must be 0â€“16 jobs")
+            if d.get("owner_confirmed") is not True or type(reserve)is not int or not 0<=reserve<=32:raise PoolError("Confirm a critical reserve of 0â€“32 slots")
+            if type(interactive)is not int or not 0<=interactive<=16:raise PoolError("Interactive admission reserve must be 0â€“16")
             prospective=dict(self.config,reserved_critical_slots=reserve,critical_admission_slots=headroom,interactive_admission_slots=interactive)
             try:self.save(prospective)
             except (OSError,ValueError,TypeError):raise PoolError("Scheduling policy not saved; prior policy preserved",503) from None
@@ -2384,7 +2388,7 @@ def relay(args):
     sys.stdout.buffer.write(as_json(response)+b"\n");sys.stdout.buffer.flush()
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description="Qwen Pool — private opt-in distributed inference")
+    p=argparse.ArgumentParser(description="Qwen Pool â€” private opt-in distributed inference")
     sub=p.add_subparsers(dest="role",required=True)
     for role in ("worker","coordinator","relay"):
         a=sub.add_parser(role)
@@ -2393,8 +2397,8 @@ def main(argv=None):
         if role!="relay":a.add_argument("--no-browser",action="store_true")
         if role=="coordinator":a.add_argument("--admin-port",type=int,default=8764)
     args=p.parse_args(argv)
-    if not 1<=args.port<=65535:p.error("--port must be 1–65535")
-    if args.role=="coordinator" and (not 1<=args.admin_port<=65535 or args.admin_port==args.port):p.error("--admin-port must be 1–65535 and differ from --port")
+    if not 1<=args.port<=65535:p.error("--port must be 1â€“65535")
+    if args.role=="coordinator" and (not 1<=args.admin_port<=65535 or args.admin_port==args.port):p.error("--admin-port must be 1â€“65535 and differ from --port")
     if args.role=="relay":
         try:relay(args)
         except Exception as e:

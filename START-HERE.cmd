@@ -15,7 +15,7 @@ if errorlevel 1 (
  pause
  exit /b 1
 )
-echo QwenPool 0.1.6-rc1  /  private pilot
+echo QwenPool 0.1.6-rc2  /  private pilot
 echo.
 echo 1  Run automated local checks
 echo 2  Try chat with a disposable simulated model

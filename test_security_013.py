@@ -192,7 +192,7 @@ class Security013(unittest.TestCase):
             prefix=(root/rel).read_text(encoding="utf8")[:500]
             self.assertIn("SPDX-License-Identifier: AGPL-3.0-only",prefix,name)
             self.assertIn("Author/Maintainer: Ace6Rings (AI-assisted development)",prefix,name)
-        self.assertEqual(pool.VERSION,"0.1.6-rc1")
+        self.assertEqual(pool.VERSION,"0.1.6-rc2")
     def test_caller_signout_reset_and_pending_checkbox_revision_static(self):
         root=Path(pool.__file__).resolve().parent
         caller=(root/"caller.html").read_text();worker=(root/"worker.html").read_text()

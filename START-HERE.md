@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-# QwenPool 0.1.6-rc1 • Friends pilot
+# QwenPool 0.1.6-rc2 • Friends pilot
 
 Start with the disposable local test. Move to a second approved PC with the synthetic model only after both machines pass locally. This unsigned Python source build assumes trusted operators, private machines and synthetic data. No public listener, external telemetry, model download or automatic machine configuration is included.
 
@@ -14,7 +14,7 @@ The equivalent commands are `python -B -X utf8 pilot.py check` and `python -B -X
 
 ## Persistent test with a coordinator and a worker
 
-Use the same version everywhere. One machine can perform both roles. Open a separate terminal per service. The launcher prints the private state folder, separate from 0.1.5. No migration is required.
+Use the same version everywhere. One machine can perform both roles. Open a separate terminal per service. The launcher prints the private state folder, separate from 0.1.5. RC2 retains the RC1 state path to preserve restrictions. Stop all previous services before upgrading. Use one version across the pool.
 
 | Choice | Command after python pilot.py | Role |
 |---|---|---|
