@@ -26,7 +26,7 @@ TERMINAL={"done","failed","declined","cancelled","expired"}
 PURPOSES={"chat","code","test","docs","data","review","planning","mechanical","interactive","critical","other"}
 INTERNAL_CALLER_ID="00000000-0000-4000-8000-000000000001"
 INTERNAL_CALLER_NAME="Synthetic internal fixture"
-ALLOWED_FIELDS={"model","messages","stream","stream_options","tools","tool_choice","parallel_tool_calls","max_tokens","max_completion_tokens","temperature","top_p","top_k","min_p","seed","stop","frequency_penalty","presence_penalty","response_format","reasoning_effort","extra_body","pool_purpose","pool_session_id"}
+ALLOWED_FIELDS={"model","messages","stream","stream_options","tools","tool_choice","parallel_tool_calls","max_tokens","max_completion_tokens","temperature","top_p","top_k","min_p","seed","stop","frequency_penalty","presence_penalty","response_format","reasoning_effort","extra_body","pool_purpose","pool_session_id","pool_input_budget"}
 # Extra body may not override endpoint, auth, prompt, or model; forbid unknown keys by default.
 class PoolError(Exception):
     def __init__(self,msg,status=400):
@@ -305,6 +305,15 @@ def validate_request(data):
         fmt=data["response_format"]
         if not isinstance(fmt,dict) or not isinstance(fmt.get("type"),str) or fmt["type"] not in {"text","json_object","json_schema"}:raise PoolError("Invalid response_format")
         if fmt["type"]=="json_schema" and not isinstance(fmt.get("json_schema"),dict):raise PoolError("Invalid response schema")
+    # An optional caller budget constrains prompt-bearing content without
+    # silently truncating history, schemas, or tool results. Validate both at
+    # the gateway and again at worker admission; worker/engine caps still apply.
+    if "pool_input_budget" in data:
+        budget=data["pool_input_budget"]
+        if type(budget) is not int or not 128<=budget<=262144:
+            raise PoolError("pool_input_budget must be an integer between 128 and 262144")
+        if approx_input_tokens(data)>budget:
+            raise PoolError("Estimated input exceeds pool_input_budget; submit a smaller task packet",413)
     if "max_tokens" not in data:
         data=dict(data,max_tokens={"interactive":512,"bulk":1024,"critical":2048}[lane_for(data["model"])])
     return data
@@ -1187,7 +1196,7 @@ class Worker:
     @staticmethod
     def infer(j,config,emit,cancelled):
         host,port=local_url(config["endpoint"])
-        req=dict(j.request); requested_model=req["model"]; req["model"]=config["model"];req.pop("pool_purpose",None);req.pop("pool_session_id",None)
+        req=dict(j.request); requested_model=req["model"]; req["model"]=config["model"];req.pop("pool_purpose",None);req.pop("pool_session_id",None);req.pop("pool_input_budget",None)
         effort=effort_for(req)
         if effort=="auto":req.pop("reasoning_effort",None)
         elif effort=="off":req["reasoning_effort"]="none"

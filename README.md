@@ -105,6 +105,38 @@ Keep coordinator online. Forward **only caller port 8765** via an independently 
 
 Populate the dedicated known_hosts file with the verified coordinator host public key using an independently checked SHA-256 fingerprint; never accept an unverified key at first connection. The tunnel account must be separate, least-privilege and limited to the caller port. Not the restricted worker relay account. Never publish port 8764, 8766, inference ports or plaintext internet/LAN proxies. The caller opens http://127.0.0.1:8765 through the protected tunnel and signs in using their own token. iPhone tunnel setup depends on approved platform/client; not tested or configured here. Signout aborts/reloads the page; the chat and token are not stored persistently by the browser UI (export explicitly downloads chat).
 
+## Compact task packets (optional)
+
+For bounded mechanical work, use an independent, short task packet and
+explicitly choose no reasoning. The optional top-level `pool_input_budget`
+field caps the pool's **estimated input** tokens (128–262,144). Requests above
+the cap are rejected with HTTP 413 before inference; the pool never silently
+truncates messages, tools or schemas. The field is checked at both coordinator
+and worker admission, then removed before the backend model request. Both
+components need this version to accept the new field. Existing clients that
+omit it are unchanged.
+
+Example body (send to your already authorized gateway with its existing caller
+token, not to a remote model directly):
+
+```json
+{
+  "model": "qwenpool/bulk",
+  "messages": [{"role":"user","content":"Return the count of items in [2,4,6] as a JSON object."}],
+  "pool_input_budget": 1024,
+  "max_tokens": 128,
+  "reasoning_effort": "off",
+  "temperature": 0.2
+}
+```
+
+The estimate includes tool and response-format schemas and may differ from
+the backend tokenizer. It is not a measured KV-cache allocation, exact token
+counter, or GPU resource guarantee. Host-approved context, output, tool,
+model, lane, caller and release restrictions remain in force. On rejection,
+the orchestrator should produce a smaller complete task packet instead of
+dropping requirements or retrying the same request automatically.
+
 ## T3 Code / OpenCode
 
 The gateway provides local OpenAI-compatible GET /v1/models and POST /v1/chat/completions, streaming SSE/non-stream and validated tool schemas/tool-call fragments. Tokens are individual, project and lane scoped. The worker predicts tool calls; actual agent tools/edits run on the caller machine under its approval settings. Sender is responsible for ensuring tool schemas, prompts and tool results contain only authorized project context. This app never synchronizes a repository, reads arbitrary local files, or runs caller-provided shell commands.

@@ -132,9 +132,14 @@ class Suite(unittest.TestCase):
         self.assertEqual(call_http(port,"POST","/v1/chat/completions",request(),token,origin="http://evil.example")[0],403)
         st,b,_=call_http(port,"GET","/v1/models",token=token);self.assertIn("qwenpool/coder",[x["id"] for x in json.loads(b)["data"]])
         tools=[{"type":"function","function":{"name":"fixture","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}]
-        st,b,_=call_http(port,"POST","/v1/chat/completions",request("qwenpool/coder",tools=tools,reasoning_effort="off"),token)
+        count_before=len(mock.got)
+        oversized=request("qwenpool/coder",messages=[{"role":"user","content":"x"*1500}],pool_input_budget=128)
+        self.assertEqual(call_http(port,"POST","/v1/chat/completions",oversized,token)[0],413)
+        self.assertEqual(len(mock.got),count_before)
+        st,b,_=call_http(port,"POST","/v1/chat/completions",request("qwenpool/coder",tools=tools,reasoning_effort="off",pool_input_budget=512),token)
         self.assertEqual(st,200);r=json.loads(b);self.assertEqual(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],'{"x":1}')
         self.assertEqual(mock.got[-1]["tools"],tools);self.assertEqual(mock.got[-1]["reasoning_effort"],"none")
+        self.assertNotIn("pool_input_budget",mock.got[-1])
         c.ping(next(iter(c.nodes.values())))
         st,b,ct=call_http(port,"POST","/v1/chat/completions",request(stream=True,tools=tools,reasoning_effort="low"),token)
         self.assertEqual(st,200);self.assertIn("text/event-stream",ct);events=[json.loads(x[6:]) for x in b.decode().splitlines() if x.startswith("data: {")]

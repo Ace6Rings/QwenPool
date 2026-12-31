@@ -44,6 +44,23 @@ class RuntimeNext(unittest.TestCase):
   a=request();b=request();b["messages"][0]["content"]="Ω"*100;a["messages"][0]["content"]="a"*100
   self.assertGreater(pool.approx_input_tokens(b),pool.approx_input_tokens(a))
   self.assertEqual([pool.validate_request(request(m))["max_tokens"] for m in ("qwenpool/auto","qwenpool/bulk","qwenpool/critical")],[512,1024,2048])
+ def test_compact_input_budget_constraints(self):
+  # Boundary and strictly typed opt-in; normal requests are unchanged.
+  base=request(messages=[{"role":"user","content":"a"*900}])
+  budget=pool.approx_input_tokens(base)
+  self.assertGreater(budget,128)
+  self.assertEqual(pool.validate_request(dict(base,pool_input_budget=budget))["pool_input_budget"],budget)
+  self.assertNotIn("pool_input_budget",pool.validate_request(base))
+  with self.assertRaises(pool.PoolError):pool.validate_request(dict(base,pool_input_budget=budget-1))
+  for invalid in (True,False,127,262145,0,"512",512.0,None,{}):
+   with self.subTest(invalid=invalid),self.assertRaises(pool.PoolError):
+    pool.validate_request(dict(base,pool_input_budget=invalid))
+  # Tools and response schemas are part of the same estimate: no silent drop.
+  large_tools=[{"type":"function","function":{"name":"fixture","description":"x"*1500,"parameters":{"type":"object"}}}]
+  with self.assertRaises(pool.PoolError):pool.validate_request(dict(base,pool_input_budget=budget,tools=large_tools))
+  with self.assertRaises(pool.PoolError):pool.validate_request(dict(base,pool_input_budget=budget,response_format={"type":"json_schema","json_schema":{"name":"x","schema":{"description":"x"*1500}}}))
+  unicode_req=request(messages=[{"role":"user","content":"Ω"*900}])
+  with self.assertRaises(pool.PoolError):pool.validate_request(dict(unicode_req,pool_input_budget=budget))
  def test_expired_pending_cannot_launch(self):
   with tempfile.TemporaryDirectory() as td:
    called=threading.Event();w=pool.Worker(Path(td),0,backend=lambda *_:called.set())
