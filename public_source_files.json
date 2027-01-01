@@ -75,6 +75,8 @@
     "hub.py",
     "hub_ui.py",
     "ace.py",
-    "test_ace.py"
+    "test_ace.py",
+    "caller_api.py",
+    "test_caller_api.py"
   ]
 }

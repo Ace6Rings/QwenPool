@@ -51,33 +51,44 @@ def host_loop(worker, valid, emit, stop, answers):
 
 
 def caller_loop(own, peer, valid, emit, stop, answers):
-    models, session = device_wire.models(own, peer, valid, stop)
-    if len(models) != 1:
-        raise RuntimeError('No model registered. Ask the host to connect to this coordinator first.')
-    model = models[0]
-    history = []
-    emit('ready', 'Connected to ' + model)
-    while not stop.is_set():
-        try:
-            prompt = answers.get(timeout=.2)
-        except queue.Empty:
-            continue
-        if not isinstance(prompt, str) or not prompt.strip():
-            continue
-        if not valid() or stop.is_set():
-            return
-        if prompt.strip() == '/new':
-            history.clear()
-            emit('reply', 'Conversation cleared.')
-            continue
-        messages = history + [dict(role='user', content=prompt)]
-        try:
-            reply = device_wire.complete(own, peer, valid, model, messages, session, stop)
-        except RuntimeError as exc:
-            emit('reply', 'Request failed. ' + str(exc))
-            continue
-        history = messages + [dict(role='assistant', content=reply)]
-        emit('reply', reply)
+    import caller_api
+    routes = caller_api.discover(own, peer, valid, stop)
+    names = list(routes)
+    histories = {n: [] for n in routes}
+
+    def complete(name, messages):
+        model, session = routes[name]
+        return device_wire.complete(own, peer, valid, model, messages, session, stop)
+
+    bridge = caller_api.Bridge(routes, complete, stop)
+    try:
+        emit('bridge', bridge)
+        emit('ready', 'Choose a host for chat or use API keys for a local app. Reconnect to refresh hosts.')
+        while not stop.is_set():
+            try:
+                answer = answers.get(timeout=.2)
+            except queue.Empty:
+                continue
+            name, prompt = answer if isinstance(answer, tuple) else (names[0], answer)
+            if not isinstance(prompt, str) or not prompt.strip() or name not in routes:
+                continue
+            if not valid() or stop.is_set():
+                return
+            history = histories[name]
+            if prompt.strip() == '/new':
+                history.clear()
+                emit('reply', 'Conversation cleared.')
+                continue
+            messages = history + [dict(role='user', content=prompt)]
+            try:
+                reply = complete(name, messages)
+            except RuntimeError as exc:
+                emit('reply', 'Request failed. ' + str(exc))
+                continue
+            histories[name] = messages + [dict(role='assistant', content=reply)]
+            emit('reply', reply)
+    finally:
+        bridge.close()
 
 
 def start(role, own, peer, real, remembered, events, stop, answers):

@@ -73,7 +73,7 @@ class Devices:
         body.rowconfigure(0, weight=1)
         left = tk.Frame(body, bg=WHITE, padx=12, pady=10)
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 12))
-        heading(left, 'Devices')
+        heading(left, 'Choose your coordinator')
         pane = tk.Frame(left, bg=WHITE)
         pane.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(pane, columns=('state',), height=4, selectmode='browse')
@@ -121,6 +121,14 @@ class Devices:
         self.end = self.button(actions, 'Stop', self.disconnect, PALE, ALERT)
         self.end.pack(side='right')
         self.model = ttk.Checkbutton(actions, text='Real llama.cpp', variable=self.real)
+        self.bridge = self.key_window = None
+        self.tools = ttk.Frame(right)
+        ttk.Label(self.tools,text='Host / model').pack(side='left')
+        self.pick = ttk.Combobox(self.tools,state='readonly',width=30)
+        self.pick.pack(side='left',fill='x',expand=True,padx=6)
+        self.pick.bind('<<ComboboxSelected>>', lambda e:self.display(
+            self.pick.get(),'Separate history for each host. Type /new to reset this chat.',True))
+        ttk.Button(self.tools,text='API keys',command=self.api_keys).pack(side='right')
         self.log = ScrolledText(right, wrap='word', width=36, height=9, padx=10, pady=8,
                                 font=('Segoe UI', 10), bg=PALE, fg=INK,
                                 relief='flat', state='disabled', cursor='arrow')
@@ -187,8 +195,7 @@ class Devices:
         else:
             self.send_btn.pack(side='right')
             self.input.pack(side='left', fill='x', expand=True, padx=(0, 8), ipady=4)
-            self.display('Chat through a coordinator', 'A host must register with this coordinator first. '
-                         'Approve the coordinator and connect. Both the coordinator and host can read messages.', True)
+            self.display('Chat through a coordinator', '1. Select the coordinator, not another caller.\n2. Verify its address, then Approve & remember.\n3. Connect and choose a model host.\n\nThe coordinator and selected host can read your messages.', True)
         self.input_access()
         self.selected()
         def work():
@@ -218,9 +225,14 @@ class Devices:
                 for peer, online in sorted(rows, key=lambda r: (not r[1], r[0]['name'])):
                     item = self.tree.insert('', 'end', text=peer['name'])
                     self.update_row(item, peer, online)
-                if len(peers) == 1:
+                trusted = [k for k, (_, online, saved, denied) in self.devices.items()
+                           if online and saved and not denied]
+                if len(trusted) == 1:
+                    self.tree.selection_set(trusted[0])
+                    self.tree.see(trusted[0])
+                elif len(peers) == 1:
                     self.tree.selection_set(self.tree.get_children()[0])
-                self.status.set('Select your coordinator.' if peers else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
+                self.status.set('Saved coordinator selected. Check its address, then connect.' if len(trusted)==1 else 'Select your coordinator.' if peers else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
             except Exception as exc:
                 self.display('Unable to read saved devices', str(exc), error=True)
                 self.status.set('Check permissions on your private device folder.')
@@ -320,8 +332,66 @@ class Devices:
             self.enabled(item, chat)
         for item in (self.allow, self.deny):
             self.enabled(item, review)
+        self.pick.configure(state='readonly' if chat else 'disabled')
         if chat:
             self.input.focus_set()
+
+    def api_keys(self):
+        bridge = self.bridge
+        if not bridge or bridge.closed:
+            return
+        if self.key_window and self.key_window.winfo_exists():
+            self.key_window.lift()
+            return
+        win = self.key_window = tk.Toplevel(self.win)
+        win.title('QwenPool / Local API keys')
+        frame = ttk.Frame(win,padding=18)
+        frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text='Connect an OpenAI-compatible app',font=('Segoe UI',13,'bold')).pack(anchor='w')
+        ttk.Label(frame,text='Keys allow text chat on all listed hosts until revoked or disconnected.\nOnly paste into trusted local apps. Keep QwenPool open.').pack(anchor='w',pady=8)
+        def copy(value):
+            win.clipboard_clear()
+            win.clipboard_append(value)
+        def field(label,value):
+            bar=ttk.Frame(frame)
+            bar.pack(fill='x',pady=4)
+            ttk.Label(bar,text=label,width=12).pack(side='left')
+            box=ttk.Entry(bar,width=46)
+            box.insert(0,value)
+            box.configure(state='readonly')
+            box.pack(side='left',expand=True,fill='x')
+            ttk.Button(bar,text='Copy',command=lambda:copy(value)).pack(side='right')
+        field('Base URL','http://127.0.0.1:18767/v1')
+        for name in bridge.routes:
+            field('Model ID',name)
+        ttk.Label(frame,text='Active keys by ID').pack(anchor='w',pady=(10,2))
+        keys=tk.Listbox(frame,height=4,exportselection=False)
+        keys.pack(fill='x')
+        for label in list(bridge.keys):
+            keys.insert('end',label)
+        def create():
+            try:
+                label,key=bridge.issue()
+            except (OSError,RuntimeError) as exc:
+                messagebox.showerror('Cannot start API',str(exc),parent=win)
+                return
+            keys.insert('end',label)
+            popup=tk.Toplevel(win)
+            popup.title('Save this key now')
+            ttk.Label(popup,text='Shown once. Copy into the API key field of your local app.',padding=12).pack()
+            box=ttk.Entry(popup,width=70)
+            box.insert(0,key)
+            box.configure(state='readonly')
+            box.pack(padx=12)
+            ttk.Button(popup,text='Copy key and close',command=lambda:(copy(key),popup.destroy())).pack(pady=12)
+            popup.grab_set()
+        def revoke():
+            if keys.curselection():
+                i=keys.curselection()[0]
+                bridge.revoke(keys.get(i))
+                keys.delete(i)
+        ttk.Button(frame,text='Generate API key',command=create).pack(side='left',pady=8)
+        ttk.Button(frame,text='Revoke selected',command=revoke).pack(side='right')
 
     def send(self):
         prompt = self.input.get().strip()
@@ -330,8 +400,8 @@ class Devices:
         self.input.delete(0, 'end')
         self.input_access()
         self.display('You', prompt, clear=prompt.strip() == '/new')
-        self.answers.put(prompt)
-        self.status.set('Waiting for host review and reply...')
+        self.answers.put((self.pick.get(),prompt))
+        self.status.set('Waiting for the selected host...')
 
     def answer(self, allow):
         if str(self.allow['state']) == 'disabled':
@@ -355,6 +425,11 @@ class Devices:
                     self.status.set(text)
             elif self.stop.is_set():
                 continue
+            elif kind == 'bridge':
+                self.bridge=text
+                self.pick.configure(values=list(text.routes))
+                self.pick.current(0)
+                self.tools.pack(before=self.log,fill='x',pady=(0,8))
             elif kind == 'review':
                 self.display('Review before approving', text, True)
                 self.input_access(review=True)
@@ -369,6 +444,10 @@ class Devices:
             else:
                 self.status.set(text)
         if self.thread and not self.thread.is_alive() and self.events.empty():
+            self.tools.pack_forget()
+            self.bridge=None
+            if self.key_window and self.key_window.winfo_exists():
+                self.key_window.destroy()
             self.thread = self.active = None
             self.input_access()
             self.input.configure(state='normal')

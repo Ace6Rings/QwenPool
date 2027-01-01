@@ -20,4 +20,16 @@ The launcher chooses a graphical window when a working display and Tk are availa
 
 Python 3.10+, Bash, sha256sum and native Linux Tailscale are required for network roles. Tk is optional. The launcher asks before installing packages from configured repositories. If Tailscale is unavailable, install it from https://tailscale.com/download/linux then sign in to the intended tailnet. WSL does not automatically use the Windows Tailscale identity. Keep private state in a Linux home directory. Saved decisions use ~/.local/share/QwenPoolDevices and real backend settings use ~/.local/share/QwenPoolQuick.
 
-Only one host can register at a time. Use separate trusted devices for the three roles. This archive includes the same application files as the Windows coordinator release.
+Multiple hosts may register. Use separate trusted devices for the three roles. This archive includes the same application files as the Windows coordinator release.
+
+## Multiple hosts and API keys
+
+Upgrade the coordinator first. Connect as a caller and pick a host in Host / model. The coordinator model is coordinator/local-model. Remote hosts have distinct IDs such as host-0123456789ab/demo. The admin can match them to devices in Activity. Up to eight remote hosts can register. Each host processes one request at a time. Chats have separate histories. Reconnect to rediscover hosts after registration or changes.
+
+For an OpenAI-compatible local app, connect first and choose API keys > Generate API key. Copy the key once. Keep QwenPool connected. Set the provider to OpenAI-compatible chat, paste the key, use http://127.0.0.1:18767/v1 as the base URL and copy a model ID from the window. Select a different model ID in each concurrent request to use different hosts. Requests never fail over to another machine.
+
+Keys grant access to every listed host for this caller session. Select an ID and Revoke selected to disable a key. Disconnect invalidates all keys. Revocation cannot recall work already sent. Use only trusted local tools. The coordinator and selected host can read prompts. No caller API key is forwarded.
+
+Linux terminal callers can use /hosts, /use 2, /key, /keys and /revoke ID. The key appears once in terminal output. Avoid recording the terminal.
+
+Supported endpoints are GET /v1/models and POST /v1/chat/completions with Bearer authentication. Text only. Streaming clients receive one buffered response followed by DONE. System and developer messages are passed as labeled user text. The host controls sampling and output limits. Disable tools, images, structured output and Responses API mode.

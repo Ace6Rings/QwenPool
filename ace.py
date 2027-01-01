@@ -65,13 +65,13 @@ class Ace(hub_ui.Dashboard):
         bar=ttk.Frame(panel)
         bar.pack(fill='x',pady=5)
         ttk.Label(bar,textvariable=self.route_label).pack(side='left')
-        ttk.Button(bar,text='Use Ace',command=lambda:self.choose(None)).pack(side='right')
-        self.remote_button=ttk.Button(bar,text='Use remote host',command=self.pick)
+        ttk.Button(bar,text='Legacy Ace default',command=lambda:self.choose(None)).pack(side='right')
+        self.remote_button=ttk.Button(bar,text='Legacy remote default',command=self.pick)
         self.remote_button.pack(side='right')
     def pick(self):
         host=self.broker.host if self.broker else None
         if host and not host.closed.is_set() and messagebox.askokcancel('Switch host',
-                f'New sessions will send prompts to {host.ip} ({host.model}). The host can read them. Callers must reconnect.'):
+                f'Legacy clients will send prompts to {host.ip} ({host.model}). The host can read them. Callers must reconnect.'):
             if self.broker.host is host and not host.closed.is_set():
                 self.choose(host)
     def choose(self,host):
@@ -92,7 +92,7 @@ class Ace(hub_ui.Dashboard):
                 sid=secrets.token_hex(16)
                 busy=threading.Lock()
                 def handle(sock,ip,req,host):
-                    if self.remote is not None:
+                    if self.remote is not None and req.get('session') != sid:
                         if host is self.remote:
                             return False
                         return True
@@ -137,7 +137,10 @@ class Ace(hub_ui.Dashboard):
                             busy.release()
                     if valid():
                         wire._send(sock,res,pool.MAX_RESULT)
-                with hub.serve(own,self.directory.authorize,log,local_handler=handle,on_start=lambda b:setattr(self,'broker',b)) as port:
+                def attach(broker):
+                    broker.local_session = sid
+                    self.broker = broker
+                with hub.serve(own,self.directory.authorize,log,local_handler=handle,on_start=attach) as port:
                     self.events.put(('ready',f"QwenPool coordinator   /   {own['name']}   /   {own['ip']}:{port}"))
                     log('Ready for approved callers. Local model port is private.')
                     last=None
@@ -168,9 +171,9 @@ class Ace(hub_ui.Dashboard):
         host=self.broker.host if self.broker else None
         if host and host.closed.is_set(): host=None
         self.remote_button.configure(state='normal' if host else 'disabled')
-        self.route_label.set(('Serving on Ace' if self.remote is None else
+        self.route_label.set(('Default: Ace' if self.remote is None else
             'Serving on '+host.ip if host and self.remote is host else 'Remote disconnected - choose a host')+
-            ('   |   Connected: '+host.ip if host and self.remote is not host else ''))
+            ('   |   First peer: '+host.ip if host and self.remote is not host else ''))
         pending=getattr(self,'pending',None)
         if pending and not self.stop.is_set():
             self.pending=None

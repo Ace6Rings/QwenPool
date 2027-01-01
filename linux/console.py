@@ -69,6 +69,7 @@ def session(role, own, peer, real):
     # During dedicated model setup the worker owns stdin for its private key prompt.
     worker.start()
     failed = False
+    bridge = None
     try:
         while True:
             try:
@@ -83,20 +84,52 @@ def session(role, own, peer, real):
             elif kind == 'done':
                 return int(failed)
             elif not stop.is_set():
-                if kind == 'review' and role == 'host':
+                if kind == 'bridge':
+                    bridge = text
+                    names = list(bridge.routes)
+                    selected = names[0]
+                elif kind == 'review' and role == 'host':
                     print('\nReview this entire request before running it.')
                     print(clean(text))
                     answers.put(confirm('Approve this request once?'))
                 elif kind in ('ready', 'reply') and role == 'user':
                     print(('Assistant > ' if kind == 'reply' else '') + clean(text))
                     if kind == 'ready':
-                        print('Type /new to clear history or /exit to leave.')
+                        print('/hosts | /use NUMBER | /key | /keys | /revoke ID | /new | /exit')
+                        if bridge:
+                            print(*enumerate(names,1))
                     while not stop.is_set():
-                        prompt = input('You > ').strip()
+                        prompt = input((selected+' > ') if bridge else 'You > ').strip()
                         if prompt == '/exit':
                             return 0
                         if prompt:
-                            answers.put(prompt)
+                            if bridge:
+                                if prompt == '/hosts':
+                                    print(*enumerate(names,1))
+                                    continue
+                                if prompt.startswith('/use '):
+                                    if prompt[5:] in [str(i+1) for i in range(len(names))]:
+                                        selected=names[int(prompt[5:])-1]
+                                        print('Selected',selected)
+                                    else:
+                                        print('Choose a number from /hosts.')
+                                    continue
+                                if prompt == '/key':
+                                    try:
+                                        label,key=bridge.issue()
+                                        print('Local API for all listed hosts until disconnect:',bridge.url)
+                                        print('Copy once:',key)
+                                        del key
+                                    except (OSError, RuntimeError) as exc:
+                                        print(str(exc))
+                                    continue
+                                if prompt == '/keys':
+                                    print(list(bridge.keys))
+                                    continue
+                                if prompt.startswith('/revoke '):
+                                    bridge.revoke(prompt[8:])
+                                    continue
+                            answers.put((selected,prompt) if bridge else prompt)
                             break
                 elif kind == 'status' and not (real and text.startswith('Enter the dedicated model')):
                     print(clean(text), flush=True)

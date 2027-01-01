@@ -120,7 +120,7 @@ def _request(own, peer, valid, request, cancelled=None):
     payload = request.copy()
     if payload.get('action') == 'chat' and not _session(payload.pop('session', None)):
         raise RuntimeError(_INVALID)
-    if not _allowed(payload):
+    if payload != {'action':'catalog'} and not _allowed(payload):
         raise RuntimeError(_INVALID)
     if not valid():
         raise RuntimeError(_CHANGED)

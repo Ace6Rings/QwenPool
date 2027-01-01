@@ -7,12 +7,25 @@ Joining an existing pool
 3. If you see a permissions error, run Check-Caller.cmd. Caller approvals now use a separate private folder under LocalAppData/QwenPoolCaller-v1. You may need to approve the coordinator again.
 4. Reconnect after a restart or change of host. Never select a friend's caller PC as coordinator.
 
+
+## Multiple hosts and API keys
+
+Upgrade the coordinator first. Connect as a caller and pick a host in Host / model. The coordinator model is coordinator/local-model. Remote hosts have distinct IDs such as host-0123456789ab/demo. The admin can match them to devices in Activity. Up to eight remote hosts can register. Each host processes one request at a time. Chats have separate histories. Reconnect to rediscover hosts after registration or changes.
+
+For an OpenAI-compatible local app, connect first and choose API keys > Generate API key. Copy the key once. Keep QwenPool connected. Set the provider to OpenAI-compatible chat, paste the key, use http://127.0.0.1:18767/v1 as the base URL and copy a model ID from the window. Select a different model ID in each concurrent request to use different hosts. Requests never fail over to another machine.
+
+Keys grant access to every listed host for this caller session. Select an ID and Revoke selected to disable a key. Disconnect invalidates all keys. Revocation cannot recall work already sent. Use only trusted local tools. The coordinator and selected host can read prompts. No caller API key is forwarded.
+
+Linux terminal callers can use /hosts, /use 2, /key, /keys and /revoke ID. The key appears once in terminal output. Avoid recording the terminal.
+
+Supported endpoints are GET /v1/models and POST /v1/chat/completions with Bearer authentication. Text only. Streaming clients receive one buffered response followed by DONE. System and developer messages are passed as labeled user text. The host controls sampling and output limits. Disable tools, images, structured output and Responses API mode.
+
 Admin setup
 Allow TCP 18766 to the coordinator only over Tailscale. Verify device identities before granting Host or Caller separately. Refresh to see new peers. Revoke removes future access. Both the coordinator and serving host can read prompts. Only use trusted machines.
 
 Choose ONE coordinator mode
 * Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.
-* Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. One remote host may also register. Select Use remote host to switch, or Use Ace to return. Callers must reconnect.
+* Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. Updated callers choose hosts directly. Legacy default buttons affect older clients only.
 
 Ace requires these existing files under your Windows home folder in Documents/Codex/LocalQwen
   apps/llama/llama-server.exe and its runtime libraries
@@ -20,7 +33,7 @@ Ace requires these existing files under your Windows home folder in Documents/Co
   models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
 Use a compatible llama.cpp build with CUDA and the specified model. Keep local ports 8096 and 18765 free. No model files, credentials or prior approvals are included.
 
-One request at a time. This is a desktop chat prototype. Check.cmd runs the application checks. Linux instructions are included with the Linux download.
+One request per host at a time. This is a desktop chat prototype. Check.cmd runs the application checks. Linux instructions are included with the Linux download.
 
 See [Linux setup](linux/START-HERE.txt) for Linux desktop and terminal launchers.
 
@@ -28,7 +41,7 @@ See [Linux setup](linux/START-HERE.txt) for Linux desktop and terminal launchers
 
 Both PCs initiate outbound connections to the coordinator. The host keeps its connection open. The caller contacts the coordinator for discovery and each chat request. The coordinator relays messages over the registered connection and never gives either side a direct connection to the other. Both coordinator and host can read prompts. No gateway credential is sent to either client over the tailnet. Each device approval covers the entire computer.
 
-One host can register at a time. Requests are serialized. If the host changes or the coordinator restarts, reconnect before sending further messages. No automatic replay. Revocation cannot retract data already delivered or guarantee cancellation of running inference. Network sign-in and key expiry still apply. Device decisions are stored under %LOCALAPPDATA%/QwenPoolDevices. Real backend settings stay under %LOCALAPPDATA%/QwenPoolQuick/worker.
+Remote hosts register independently. If the host changes or the coordinator restarts, reconnect before sending further messages. No automatic replay. Revocation cannot retract data already delivered or guarantee cancellation of running inference. Network sign-in and key expiry still apply. Device decisions are stored under %LOCALAPPDATA%/QwenPoolDevices. Real backend settings stay under %LOCALAPPDATA%/QwenPoolQuick/worker.
 
 Check.cmd runs a local synthetic diagnostic. This is a desktop chat preview. Physical three-PC networking and real inference still require field verification. The underlying pilot displays 0.1.6-rc2. The legacy numbered modes below are separate tools and are not needed for this flow.
 

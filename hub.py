@@ -2,6 +2,7 @@
 # Author/Maintainer: Ace6Rings (AI-assisted development)
 """One coordinator listener. Hosts register outbound and never learn caller addresses."""
 import contextlib
+import hashlib
 import ipaddress
 import secrets
 import select
@@ -34,6 +35,8 @@ class _Coordinator:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.host = None
+        self.hosts = {}
+        self.local_session = None
 
     def identity(self, ip, role):
         if not self.stop.is_set():
@@ -61,21 +64,23 @@ class _Coordinator:
             return
         host = _Host(sock, ip, node, request['model'])
         with self.lock:
-            if self.host or self.stop.is_set():
+            if node in self.hosts or len(self.hosts)>=8 or self.stop.is_set():
                 busy = True
             else:
                 busy = False
                 host.io.acquire()
-                self.host = host
+                self.hosts[node] = host
+                if not self.host:
+                    self.host = host
         if busy:
-            wire._send(sock, {'error': 'Coordinator already has a host.'}, 1024)
+            wire._send(sock, {'error': 'Already registered or host limit reached.'}, 1024)
             return
         try:
             try:
                 wire._send(sock, {'registered': True}, 1024)
             finally:
                 host.io.release()
-            self.notify(f'Host online: {ip} ({host.model})')
+            self.notify(f'Host online: {ip} / host-{hashlib.sha256(node.encode()).hexdigest()[:12]} ({host.model})')
             next_check = time.monotonic() + 5
             while not host.closed.wait(.15):
                 if time.monotonic() < next_check:
@@ -105,10 +110,11 @@ class _Coordinator:
         finally:
             host.close()
             with self.lock:
+                self.hosts.pop(node, None)
                 if self.host is host:
-                    self.host = None
+                    self.host = next(iter(self.hosts.values()), None)
             if not self.stop.is_set():
-                self.notify('Host disconnected. Waiting for a host.')
+                self.notify(f'Host disconnected: {ip}')
 
     def exchange(self, host, request, caller_valid):
         if not host.io.acquire(timeout=2):
@@ -138,8 +144,26 @@ class _Coordinator:
         if request.get('action') == 'register':
             return self.register(sock, ip, request)
         with self.lock:
+            hosts = list(self.hosts.values())
             host = self.host
-        if local_handler and local_handler(sock,ip,request,host):
+        if request == {'action':'catalog'}:
+            node = self.identity(ip,'user')
+            if not node:
+                return
+            rows = []
+            if self.local_session:
+                rows.append(['coordinator','qwenpool/local-model',self.local_session])
+            for h in hosts:
+                if h.node != node and h.ip != ip and self.current(h):
+                    label = 'host-' + hashlib.sha256(h.node.encode()).hexdigest()[:12]
+                    rows.append([label,h.model,h.session])
+            if self.identity(ip,'user') == node:
+                wire._send(sock,{'hosts':rows},8192)
+            return
+        target = next((h for h in hosts if h.session == request.get('session')), None)
+        if target:
+            host = target
+        elif local_handler and local_handler(sock,ip,request,host):
             return
         session = request.pop('session', None) if request.get('action') == 'chat' else None
         if not wire._allowed(request):
@@ -197,7 +221,7 @@ def serve(own, authorize, notify, *, local_handler=None, on_start=None):
                 return
             with guard:
                 if (hub.stop.is_set() or ip == address or ipaddress.IPv4Address(ip) not in wire.TAIL
-                        or len(clients) >= 12 or sum(addr == ip for addr, _ in clients.values()) >= 3):
+                        or len(clients) >= 32 or sum(addr == ip for addr, _ in clients.values()) >= 11):
                     client.close()
                     continue
                 thread = threading.Thread(target=worker, args=(client, ip), daemon=True)
@@ -219,8 +243,8 @@ def serve(own, authorize, notify, *, local_handler=None, on_start=None):
             server.close()
             listener.join(1)
             with hub.lock:
-                if hub.host:
-                    hub.host.close()
+                for host in hub.hosts.values():
+                    host.close()
             with guard:
                 active = list(clients.items())
             for client, _ in active:
