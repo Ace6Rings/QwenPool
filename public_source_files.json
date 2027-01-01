@@ -63,6 +63,14 @@
     "test_quick.py",
     "test_quickhost.py",
     "test_quickcall.py",
-    "test_quicknet.py"
+    "test_quicknet.py",
+    "identity.py",
+    "device_wire.py",
+    "device_link.py",
+    "device_admin.py",
+    "devices_ui.py",
+    "test_identity.py",
+    "test_device_wire.py",
+    "test_device_link.py"
   ]
 }

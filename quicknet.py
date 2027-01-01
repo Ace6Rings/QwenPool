@@ -23,7 +23,7 @@ def _address(node):
             return value
 
 
-def _devices():
+def _status():
     if os.name == 'nt':
         cli = Path(os.environ.get('ProgramFiles', r'C:\Program Files'))/'Tailscale'/'tailscale.exe'
     else:
@@ -40,6 +40,14 @@ def _devices():
         state = json.loads(proc.stdout)
         if proc.returncode or state.get('BackendState') != 'Running':
             raise RuntimeError('Open Tailscale, sign in, and connect this PC before retrying.')
+        return state
+    except (ValueError, AttributeError, TypeError):
+        raise RuntimeError('Check that Tailscale is connected and signed in, then retry.') from None
+
+
+def _devices():
+    state = _status()
+    try:
         own = _address(state.get('Self') or {})
         if not own or state['Self'].get('Online') is False:
             raise RuntimeError('This PC is offline or missing a Tailscale IPv4 address. Reconnect Tailscale.')

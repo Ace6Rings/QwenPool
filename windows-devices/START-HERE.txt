@@ -1,0 +1,15 @@
+﻿# QwenPool Devices | Windows preview
+
+Use the same Devices build on both PCs. This pairing protocol replaces the earlier Quick Sessions invitation. Both participants need Tailscale and Python 3.10+ with Tk. Use trusted single-user computers. Approval covers the selected computer and any process on it.
+
+1. Extract the outer ZIP. Run Host.cmd on the model PC and User.cmd on the caller PC. Keep the bundled inner ZIP intact. From the source package use START-HERE.cmd and choose H or J.
+2. Network admin — open Manage access. Invite the person as a member if needed, then check the Tailscale Machines approval queue. Verify who owns the device. Approve expected devices only. Remove or leave unknown requests pending. Allow only TCP 18766 from caller to host. In a tailnet with the QwenPool role policy, use tag:qwenpool-host and tag:qwenpool-caller for dedicated machines. A personal PC can use a narrow address grant instead.
+3. On both PCs — refresh, verify the device name and IP, then choose Approve & remember. Never accept a device based on its name alone. Deny saves a block. Reapproval is explicit. If a PC does not appear, check membership, device approval and the access policy.
+4. Host — choose Start hosting. The default simulated model needs no model installation. For real use select Real llama.cpp and follow the host terminal prompts for a dedicated keyed local server with /slots. Its local backend key stays on the host. Use simulated prompts first.
+5. Caller — choose Connect, type a message, and press Enter. The host reviews each prompt before inference. Type /new to clear conversation history.
+6. Revoke ends the local pairing for the selected role. Stop ends just the session. For network-wide removal use Manage access and remove the machine or its grants in Tailscale. Stop cannot retract prompts already delivered or guarantee immediate cancellation of running model work.
+
+No shared QwenPool password or invitation is generated for this flow. A fresh gateway credential remains local to the host. Saved decisions use the device ID, account ID, network ID and address in %LOCALAPPDATA%/QwenPoolDevices. Reapprove after an identity change. Backend settings for real models persist under %LOCALAPPDATA%/QwenPoolQuick/worker. Tailscale sign-in and key expiry still apply. No admin credential is included in the app.
+
+Check.cmd runs the local synthetic diagnostic. No automatic firewall changes. Live two-PC operation and real inference still need field verification.
+

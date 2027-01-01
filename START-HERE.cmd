@@ -18,8 +18,8 @@ if errorlevel 1 (
 echo QwenPool 0.1.6-rc2  /  private pilot
 echo.
 echo L  Chat on this PC
-echo H  Host for one Tailscale device
-echo J  Join with a private invitation
+echo H  Host a model and approve devices
+echo J  Connect to an approved host
 echo.
 echo Advanced tools
 echo 1  Run automated local checks

@@ -170,12 +170,19 @@ def smoke(root, count, interactive=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['local','share','join','check','demo','worker','coordinator','fixture','fixture-host','probe'])
+    parser.add_argument('mode',choices=['devices','host-ui','local','share','join','check','demo','worker','coordinator','fixture','fixture-host','probe'])
     parser.add_argument('--jobs',type=int,choices=range(2,101),default=4,metavar='2..100')
     parser.add_argument('--no-browser',action='store_true')
     args = parser.parse_args()
     integrity()
     print('QwenPool',pool.VERSION)
+    if args.mode in ('devices', 'host-ui'):
+        try:
+            import devices_ui
+        except ImportError as exc:
+            raise RuntimeError('Install Python with Tk support. Missing module: '+str(exc.name)) from None
+        devices_ui.main('host' if args.mode == 'host-ui' else 'user')
+        return 0
     if args.mode in ('local','share','join'):
         import quick
         try:

@@ -55,7 +55,7 @@ def dedicated_model():
 
 
 @contextlib.contextmanager
-def start_host(real=False, shared=False):
+def start_host(real=False, shared=False, *, ui_consent=False):
     with contextlib.ExitStack() as stack:
         if real:
             root = pool.default_state("worker").parent.parent / "QwenPoolQuick"
@@ -70,9 +70,9 @@ def start_host(real=False, shared=False):
                             alias="demo", context=8192, max_tokens=512, max_seconds=30, efforts=["off"])
             print("Synthetic demo only. No real inference.")
         print("One caller can request interactive jobs. Review each request before it uses this PC.")
-        if shared:
-            print("Shared session. Give the caller token only to your intended tester.")
-        pilot.require(input("Allow this PC to process approved prompts for this session? [y/N] ")
+        if shared and not ui_consent:
+            print("Shared session. Use a trusted, single-user device.")
+        pilot.require(ui_consent is True or input("Allow this PC to process approved prompts for this session? [y/N] ")
                       .strip().lower() in {"y", "yes"}, "Hosting cancelled.")
         pool.private_dir(root)
         previous = os.environ.get("QWENPOOL_RELEASE_MODE")

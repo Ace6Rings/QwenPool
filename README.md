@@ -1,17 +1,18 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-# Quick sessions • local preview based on 0.1.6-rc2
+# QwenPool Devices | Windows preview
 
-Extract the entire ZIP into its own writable folder on Windows with Python 3.10+. Double-click **START-HERE.cmd**. Choose a letter. Start with simulated prompts. The numbered tools below are still available.
+Use the same Devices build on both PCs. This pairing protocol replaces the earlier Quick Sessions invitation. Both participants need Tailscale and Python 3.10+ with Tk. Use trusted single-user computers. Approval covers the selected computer and any process on it.
 
-* **L — Chat on this PC.** Press Enter for a simulated model, confirm with Y, type a message, then review and approve with Y. No browser or credentials needed.
-* **H — Host.** Sign both trusted PCs into the same Tailscale network first. Pick the caller by device name and address. Choose the model and confirm. Send only the QP1/ line over a private channel. Leave the window open and review each incoming request. Enter declines. Ctrl+C ends the session.
-* **J — Join.** Paste the invitation into the hidden prompt, press Enter and verify the host name before confirming. Type messages directly. Use /new to clear the conversation or /exit to disconnect. The invitation can be reused from that device until the host stops. The host sees the whole conversation.
+1. Extract the outer ZIP. Run Host.cmd on the model PC and User.cmd on the caller PC. Keep the bundled inner ZIP intact. From the source package use START-HERE.cmd and choose H or J.
+2. **Network admin** — open Manage access. Invite the person as a member if needed, then check the Tailscale Machines approval queue. Verify who owns the device. Approve expected devices only. Remove or leave unknown requests pending. Allow only TCP 18766 from caller to host. In a tailnet with the QwenPool role policy, use tag:qwenpool-host and tag:qwenpool-caller for dedicated machines. A personal PC can use a narrow address grant instead.
+3. **On both PCs** — refresh, verify the device name and IP, then choose Approve & remember. Never accept a device based on its name alone. Deny saves a block. Reapproval is explicit. If a PC does not appear, check membership, device approval and the access policy.
+4. **Host** — choose Start hosting. The default simulated model needs no model installation. For real use select Real llama.cpp and follow the host terminal prompts for a dedicated keyed local server with /slots. Its local backend key stays on the host. Use simulated prompts first.
+5. **Caller** — choose Connect, type a message, and press Enter. The host reviews each prompt before inference. Type /new to clear conversation history.
+6. **Revoke** ends the local pairing for the selected role. Stop ends just the session. For network-wide removal use Manage access and remove the machine or its grants in Tailscale. Stop cannot retract prompts already delivered or guarantee immediate cancellation of running model work.
 
-For real inference on L or H, type R and supply the port, key and per-slot context of an already running dedicated, keyed loopback llama.cpp server. The app discovers its single model and checks /slots. Worker settings including the backend key persist under %LOCALAPPDATA%/QwenPoolQuick/worker. Never send the server key. Test with simulated data across both devices before real use.
+No shared QwenPool password or invitation is generated for this flow. A fresh gateway credential remains local to the host. Saved decisions use the device ID, account ID, network ID and address in %LOCALAPPDATA%/QwenPoolDevices. Reapprove after an identity change. Backend settings for real models persist under %LOCALAPPDATA%/QwenPoolQuick/worker. Tailscale sign-in and key expiry still apply. No admin credential is included in the app.
 
-The host builds one worker, coordinator and temporary caller grant. Only the caller gateway is forwarded on the Tailscale IPv4 address, TCP 18766, for the selected source IP. Both ends use loopback 18765 for matching Host checks. No changes to firewall, device enrollment or tailnet policy. If disconnected, check Tailscale sign-in, device approval, and permission from caller to host on TCP 18766. Close other quick sessions if the port is busy. Do not expose any ports publicly. Use trusted devices only. This preview has not been qualified on two physical PCs.
-
-Command equivalents are python pilot.py local, share and join. For persistent multi-worker pools use the original advanced workflow below. Its manual tunnel instructions apply only to those numbered modes.
+Check.cmd runs the local synthetic diagnostic. No automatic firewall changes. Live two-PC operation and real inference still need field verification.
 
 ---
 # QwenPool
