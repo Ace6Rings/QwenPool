@@ -51,9 +51,9 @@ def host_loop(worker, valid, emit, stop, answers):
 
 
 def caller_loop(own, peer, valid, emit, stop, answers):
-    models = device_wire.models(own, peer, valid, stop)
+    models, session = device_wire.models(own, peer, valid, stop)
     if len(models) != 1:
-        raise RuntimeError('Expected one Quick Sessions model. Check the host version.')
+        raise RuntimeError('No model registered. Ask the host to connect to this coordinator first.')
     model = models[0]
     history = []
     emit('ready', 'Connected to ' + model)
@@ -72,7 +72,7 @@ def caller_loop(own, peer, valid, emit, stop, answers):
             continue
         messages = history + [dict(role='user', content=prompt)]
         try:
-            reply = device_wire.complete(own, peer, valid, model, messages, stop)
+            reply = device_wire.complete(own, peer, valid, model, messages, session, stop)
         except RuntimeError as exc:
             emit('reply', 'Request failed. ' + str(exc))
             continue
@@ -112,15 +112,16 @@ def start(role, own, peer, real, remembered, events, stop, answers):
                 worker, _, port, token, _, _ = session
                 if port != PORT or not valid():
                     return
-                with device_wire.serve(own, peer, token, valid):
+                with device_wire.connect_host(own, peer, token, valid, stop,
+                                              lambda msg: emit('error', msg)) as model:
                     threading.Thread(target=supervise, daemon=True).start()
-                    emit('status', 'Sharing with ' + peer['name'] + '. Waiting for a request.')
+                    emit('status', 'Registered ' + model + ' with ' + peer['name'] + '. Waiting for a request.')
                     host_loop(worker, valid, emit, stop, answers)
         else:
             threading.Thread(target=supervise, daemon=True).start()
             caller_loop(own, peer, valid, emit, stop, answers)
     except (OSError, TimeoutError):
-        emit('error', 'Connection unavailable. Start sharing first and check TCP 18766 and local port 18765.')
+        emit('error', 'Connection unavailable. Start the coordinator and check TCP 18766 and local port 18765.')
     except (RuntimeError, pool.PoolError, ValueError) as exc:
         emit('error', str(exc) if not isinstance(exc, ValueError) else 'Check the model settings and try again.')
     except Exception:

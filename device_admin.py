@@ -24,9 +24,9 @@ def open_dialog(root):
             'Leave unknown requests unapproved or remove them. Removing a machine cuts its tailnet access.',
             'Open approval queue', 'machines')
     section('3   Assign access', 'For dedicated machines, use tag:qwenpool-caller or tag:qwenpool-host in Machines. '
-            'Tags replace user ownership. For personal devices grant only the required caller-to-host TCP 18766 path.',
+            'Tags replace user ownership. For personal devices grant only the required outbound TCP 18766 path to the coordinator.',
             'Review network policies', 'acls')
     ttk.Separator(frame).pack(fill='x', pady=8)
-    ttk.Label(frame, wraplength=440, text='On this PC, approve a peer in the device list. Revoke stops local access '
+    ttk.Label(frame, wraplength=440, text='On this PC, approve the coordinator in the device list. Revoke stops local access '
               'for the selected role. Network changes require Tailscale admin sign-in.').pack(anchor='w')
     ttk.Button(frame, text='Back to devices', command=dlg.destroy).pack(anchor='e', pady=(10,0))

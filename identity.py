@@ -12,7 +12,7 @@ import quicknet
 
 
 def _role(role):
-    if role not in ('host', 'user'):
+    if role not in ('host', 'user', 'hub-host', 'hub-user'):
         raise ValueError('Choose host or user.')
     return role
 
@@ -76,7 +76,7 @@ class Store:
                                      pool.default_state('worker').parent.parent / 'QwenPoolDevices')
 
     def _prefix(self, own, role):
-        key = pool.as_json([_role(role), _binding(_device(own))])
+        key = pool.as_json(['coordinator-v1', _role(role), _binding(_device(own))])
         return hashlib.sha256(key).hexdigest() + '-'
 
     def _file(self, own, peer, role):

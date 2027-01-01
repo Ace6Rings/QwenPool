@@ -71,6 +71,8 @@
     "devices_ui.py",
     "test_identity.py",
     "test_device_wire.py",
-    "test_device_link.py"
+    "test_device_link.py",
+    "hub.py",
+    "hub_ui.py"
   ]
 }

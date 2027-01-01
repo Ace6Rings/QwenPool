@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ipaddress
 import socket
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -10,70 +13,116 @@ import pool
 
 HOST = {'ip': '127.0.0.1'}
 USER = {'ip': '127.0.0.2'}
+HUB = {'ip': '127.0.0.3'}
 TOKEN = 'x' * 43
+SESSION = 'a' * 32
+MODEL = 'qwenpool/demo'
 MESSAGES = [dict(role='user', content='Hello')]
+CHAT = dict(action='chat', model=MODEL, messages=MESSAGES)
+DISCOVERY = 200, pool.as_json(dict(data=[dict(id=MODEL),dict(id=TOKEN)]))
 
 
 def yes():
     return True
 
 
-def rpc(port, payload):
-    with socket.create_connection((HOST['ip'], port), 3, (USER['ip'], 0)) as client:
-        client.sendall(len(payload).to_bytes(4, 'big') + payload)
-        return wire._receive(client, pool.MAX_RESULT, 3)
+@contextmanager
+def coordinator():
+    with socket.socket() as sock:
+        sock.bind((HUB['ip'], 0))
+        sock.listen(3)
+        sock.settimeout(4)
+        with patch.object(wire, 'WIRE', sock.getsockname()[1]), \
+             patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')):
+            yield sock
+
+
+def reply_to(sock, expected, response):
+    wire._send(sock, expected, pool.MAX_REQUEST)
+    return wire._receive(sock, pool.MAX_RESULT, 4) == response
 
 
 class WireTests(unittest.TestCase):
     def test_require_private_overlay(self):
         for a, b in [(HOST, USER), ({'ip':'0.0.0.0'}, USER), ({'ip':'100.67.1.3'}, {'ip':'100.67.1.3'})]:
-            with self.assertRaises(RuntimeError), wire.serve(a, b, TOKEN, yes):
-                self.fail('unexpected bind')
+            with self.assertRaises(RuntimeError), wire.connect_host(a, b, TOKEN, yes, threading.Event(), print):
+                self.fail('unexpected connection')
             with self.assertRaises(RuntimeError):
                 wire.models(a, b, yes)
 
-    @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
-    @patch.object(wire, 'WIRE', 0)
-    def test_paired_device_only(self):
-        allowed = [True]
-        with wire.serve(HOST, USER, TOKEN, lambda: allowed[0]) as port, patch.object(wire, 'WIRE', port), \
-             patch('pilot.call', return_value=(200, pool.as_json(dict(data=[dict(id='qwenpool/demo'), dict(id=TOKEN)])))) as call:
-            self.assertEqual(wire.models(USER, HOST, yes), ['qwenpool/demo'])
-            call.assert_called_once_with(18765, '/v1/models', TOKEN)
-            with self.assertRaises(RuntimeError):
-                wire.models({'ip':'127.0.0.3'}, HOST, yes)
-            with self.assertRaises(RuntimeError):
-                wire.models(USER, HOST, lambda: False)
-            allowed[0] = False
-            with self.assertRaises(RuntimeError):
-                wire.models(USER, HOST, yes)
-            self.assertEqual(call.call_count, 1)
+    def register(self, server):
+        sock, addr = server.accept()
+        self.addCleanup(sock.close)
+        self.assertEqual(addr[0], HOST['ip'])
+        self.assertEqual(wire._receive(sock, 4096, 4), {'action':'register', 'model':MODEL})
+        wire._send(sock, {'registered':True}, 4096)
+        return sock
 
-    @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
-    @patch.object(wire, 'WIRE', 0)
     def test_no_credentials_or_forwarded_errors(self):
         def success(text):
             return 200, pool.as_json({'choices':[{'message':{'content':text}}], 'debug':TOKEN})
-        with wire.serve(HOST, USER, TOKEN, yes) as port, patch.object(wire, 'WIRE', port), \
-             patch('pilot.call',side_effect=[success('ok'), success(TOKEN), (403, TOKEN.encode()), ValueError(TOKEN)]) as call:
-            self.assertEqual(wire.complete(USER, HOST, yes, 'qwenpool/demo', MESSAGES), 'ok')
-            call.assert_called_once_with(18765, '/v1/chat/completions', TOKEN,
-                                         dict(model='qwenpool/demo', messages=MESSAGES, stream=False), timeout=300)
-            request = pool.as_json(dict(action='chat', model='qwenpool/demo', messages=MESSAGES))
-            for _ in range(3):
-                self.assertEqual(rpc(port, request), {'error':wire._FAILED})
+        stop = threading.Event()
+        notes = []
+        with coordinator() as server, ThreadPoolExecutor(1) as executor, \
+             patch('pilot.call',side_effect=[DISCOVERY, success('ok'), success(TOKEN), (403, TOKEN.encode()), ValueError(TOKEN)]) as call:
+            future = executor.submit(self.register, server)
+            with wire.connect_host(HOST, HUB, TOKEN, yes, stop, notes.append) as model:
+                self.assertEqual(model, MODEL)
+                with future.result(5) as sock:
+                    self.assertTrue(reply_to(sock, {'action':'ping'}, {'pong':True}))
+                    self.assertTrue(reply_to(sock, CHAT, {'reply':'ok'}))
+                    call.assert_called_with(18765, '/v1/chat/completions', TOKEN,
+                                            dict(model=MODEL, messages=MESSAGES, stream=False), timeout=300)
+                    for _ in range(3):
+                        self.assertTrue(reply_to(sock, CHAT, {'error':wire._FAILED}))
+                self.assertTrue(stop.wait(3))
+            self.assertTrue(notes)
 
-    @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
-    @patch.object(wire, 'WIRE', 0)
     def test_reject_unsafe_messages(self):
-        with wire.serve(HOST, USER, TOKEN, yes) as port, patch('pilot.call') as call:
-            chat = dict(action='chat', model='qwenpool/demo', messages=MESSAGES)
-            for bad in [dict(action='models',path='/admin'), dict(chat, headers={}), dict(chat, token='guess'),
-                        dict(chat, model='elsewhere'), dict(chat, messages=[dict(role='system',content='prompt')]),
-                        dict(chat, messages=[dict(role='user',content='ok',extra='field')])]:
-                self.assertEqual(rpc(port, pool.as_json(bad)), {'error':wire._INVALID})
-            self.assertEqual(rpc(port, b'{"action":"chat","action":"models"}'), {'error':wire._INVALID})
-            with socket.create_connection((HOST['ip'], port), 3, (USER['ip'], 0)) as client:
-                client.sendall((pool.MAX_REQUEST + 1).to_bytes(4,'big'))
-                self.assertEqual(wire._receive(client, 1000, 3), {'error':wire._INVALID})
-            call.assert_not_called()
+        for bad in [dict(action='models',path='/admin'), dict(CHAT, headers={}), dict(CHAT, token='guess'),
+                    dict(CHAT, model='elsewhere'), dict(CHAT, messages=[dict(role='system',content='prompt')]),
+                    dict(CHAT, messages=[dict(role='user',content='ok',extra='field')])]:
+            self.assertFalse(wire._allowed(bad))
+        with coordinator() as server, ThreadPoolExecutor(1) as executor, patch('pilot.call',return_value=DISCOVERY) as call:
+            for bad in [dict(CHAT, session=SESSION), dict(CHAT, model='qwenpool/local-model'), {'action':'models'}]:
+                stop = threading.Event()
+                future = executor.submit(self.register, server)
+                with wire.connect_host(HOST, HUB, TOKEN, yes, stop, lambda _:None):
+                    with future.result(5) as sock:
+                        self.assertTrue(reply_to(sock, bad, {'error':wire._INVALID}))
+                        self.assertTrue(stop.wait(3))
+            self.assertEqual(call.call_count,3)
+
+    def test_caller_session(self):
+        def handle():
+            for request, response in [
+                ({'action':'models'}, {'models':[], 'session':''}),
+                ({'action':'models'}, {'models':[MODEL], 'session':SESSION}),
+                (dict(CHAT, session=SESSION), {'reply':'ok'}),
+            ]:
+                sock, addr = server.accept()
+                with sock:
+                    self.assertEqual(addr[0], USER['ip'])
+                    self.assertEqual(wire._receive(sock, 4096, 4), request)
+                    wire._send(sock, response, 4096)
+        with coordinator() as server, ThreadPoolExecutor(1) as executor:
+            future = executor.submit(handle)
+            self.assertEqual(wire.models(USER, HUB, yes), ([], ''))
+            self.assertEqual(wire.models(USER, HUB, yes), ([MODEL],SESSION))
+            self.assertEqual(wire.complete(USER, HUB, yes, MODEL, MESSAGES, SESSION), 'ok')
+            future.result(5)
+            with self.assertRaises(RuntimeError):
+                wire.complete(USER, HUB, yes, MODEL, MESSAGES, 'invalid')
+            with self.assertRaises(RuntimeError):
+                wire.models(USER, HUB, lambda:False)
+
+    def test_invalid_frames(self):
+        raw = b'{"action":"chat","action":"models"}'
+        a,b = socket.socketpair()
+        with a,b:
+            a.sendall(len(raw).to_bytes(4,'big') + raw)
+            with self.assertRaises(ValueError):
+                wire._receive(b, 4096, 3)
+            a.sendall((pool.MAX_REQUEST+1).to_bytes(4,'big'))
+            with self.assertRaises(ValueError):
+                wire._receive(b, pool.MAX_REQUEST, 3)

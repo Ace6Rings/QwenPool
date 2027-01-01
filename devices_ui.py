@@ -101,7 +101,7 @@ class Devices:
         self.block.pack(side='left', padx=5)
         self.forget = self.button(row, 'Revoke', lambda: self.decide('revoke'), PALE, ALERT)
         self.forget.pack(side='right')
-        tk.Label(left, text='Both PCs must join the same tailnet. Refresh, verify the other PC and approve it on both sides.',
+        tk.Label(left, text='Choose only your coordinator. Verify its address with your admin. The coordinator must approve this PC for its role.',
                  bg=WHITE, fg=MUTED, justify='left', wraplength=int(260*self.scale),
                  font=('Segoe UI', 9)).pack(anchor='w', pady=(10, 5))
         links = tk.Frame(left, bg=WHITE)
@@ -182,13 +182,13 @@ class Devices:
             self.model.pack(side='left', padx=10)
             self.allow.pack(side='left')
             self.deny.pack(side='right')
-            self.display('Share with one caller', 'Approve a caller, then start hosting. The default model '
+            self.display('Register with the coordinator', 'Approve the coordinator, then register your model. The default model '
                          'returns a simulated reply. You review every request here.', True)
         else:
             self.send_btn.pack(side='right')
             self.input.pack(side='left', fill='x', expand=True, padx=(0, 8), ipady=4)
-            self.display('Chat with a trusted host', 'Ask the host to start sharing with this PC first. '
-                         'Approve their device and connect. The host can read your messages.', True)
+            self.display('Chat through a coordinator', 'A host must register with this coordinator first. '
+                         'Approve the coordinator and connect. Both the coordinator and host can read messages.', True)
         self.input_access()
         self.selected()
         def work():
@@ -220,7 +220,7 @@ class Devices:
                     self.update_row(item, peer, online)
                 if len(peers) == 1:
                     self.tree.selection_set(self.tree.get_children()[0])
-                self.status.set('Select a trusted device.' if peers else 'No other devices online. Connect both PCs to the same tailnet, then refresh.')
+                self.status.set('Select your coordinator.' if peers else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
             except Exception as exc:
                 self.display('Unable to read saved devices', str(exc), error=True)
                 self.status.set('Check permissions on your private device folder.')
@@ -246,7 +246,7 @@ class Devices:
         item = next(iter(self.tree.selection()), None)
         peer, online, saved, denied = self.devices.get(item, (None, False, False, False))
         self.selection.set(f"{peer['ip']}   /   {peer['id']}" if peer else 'No device selected')
-        self.launch.configure(text='Start hosting' if self.role.get() == 'host' else 'Connect')
+        self.launch.configure(text='Register model' if self.role.get() == 'host' else 'Connect')
         self.enabled(self.approve, online and not saved and not running)
         self.enabled(self.block, online and not denied and not running)
         self.enabled(self.end, running and not self.stop.is_set())
@@ -262,7 +262,7 @@ class Devices:
         if self.thread and action != 'revoke':
             return
         label, detail = {
-            'approve': ('Approve & remember', 'Verify this ID with the owner. Save approval for future sessions on this PC?'),
+            'approve': ('Approve & remember', 'Verify the coordinator ID with your admin. Save approval for future sessions on this PC?'),
             'deny': ('Deny device', 'Block this device on this PC until you approve it again?'),
             'revoke': ('Revoke approval', 'Stop the current session and remove saved approval on this PC?'),
         }[action]
@@ -280,7 +280,7 @@ class Devices:
             messagebox.showerror('Could not change device access', str(exc))
             return
         self.selected()
-        self.status.set({'approve': 'Approved. Start a session when both sides have approved.',
+        self.status.set({'approve': 'Coordinator saved. Your admin must also approve this PC.',
                          'deny': 'Device denied on this PC.', 'revoke': 'Approval revoked on this PC.'}[action])
 
     def connect(self):
@@ -293,8 +293,8 @@ class Devices:
         role = self.role.get()
         real = role == 'host' and self.real.get()
         detail = f"{peer['name']}   •   {peer['ip']}\nDevice ID   {peer['id']}\n\n"
-        detail += ('Allow this device to request jobs for review?' if role == 'host'
-                   else 'Connect to this host? It can read your prompts.')
+        detail += ('Register with this coordinator? It can send approved callers’ requests for your review.' if role == 'host'
+                   else 'Connect to this coordinator? Both coordinator and model host can read your prompts.')
         if real:
             detail += '\n\nComplete model setup in the terminal. Enter the server key there only.'
         if not messagebox.askokcancel('Start session', detail):

@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""A narrow JSON protocol between two pinned Tailscale devices.
+"""Outbound-only host and caller connections to a pinned coordinator.
 
 No gateway credentials leave the host. Each frame is a single UTF-8 JSON
-object preceded by a four-byte unsigned big-endian length. One RPC per TCP
-connection. Trust is granted to a device, not to an individual process.
+object preceded by a four-byte unsigned big-endian length. Callers use one RPC per
+connection. Hosts register a persistent connection for serialized jobs.
 """
 import contextlib
 import ipaddress
 import json
 import re
+import select
 import socket
 import threading
 import time
@@ -109,36 +110,27 @@ def _local(request, token):
     return {'error': _FAILED}
 
 
-def _handle(client, token, valid, stop):
-    try:
-        request = _receive(client, pool.MAX_REQUEST, 15)
-        if not _allowed(request):
-            raise ValueError(_INVALID)
-    except (ValueError, RecursionError):
-        _send(client, {'error': _INVALID}, pool.MAX_RESULT)
-        return
-    if stop.is_set() or not valid() or stop.is_set():
-        return
-    try:
-        result = _local(request, token)
-    except Exception:
-        result = {'error': _FAILED}
-    if not stop.is_set() and valid() and not stop.is_set():
-        _send(client, result, pool.MAX_RESULT)
+def _session(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
 
 
 def _request(own, peer, valid, request, cancelled=None):
     source, remote = _addresses(own, peer)
-    if not _allowed(request):
+    payload = request.copy()
+    if payload.get('action') == 'chat' and not _session(payload.pop('session', None)):
+        raise RuntimeError(_INVALID)
+    if not _allowed(payload):
         raise RuntimeError(_INVALID)
     if not valid():
         raise RuntimeError(_CHANGED)
     try:
         with socket.create_connection((remote, WIRE), timeout=6, source_address=(source, 0)) as sock:
+            if not valid() or (cancelled and cancelled.is_set()):
+                raise RuntimeError(_CHANGED)
             _send(sock, request, pool.MAX_REQUEST)
             response = _receive(sock, pool.MAX_RESULT, 320 if request['action'] == 'chat' else 40, cancelled)
     except (OSError, ValueError, RecursionError):
-        raise RuntimeError('Host unavailable or invalid response. Check sharing and TCP 18766.') from None
+        raise RuntimeError('Coordinator unavailable or invalid response. Check approval and TCP 18766.') from None
     if not valid():
         raise RuntimeError(_CHANGED)
     return response
@@ -147,77 +139,103 @@ def _request(own, peer, valid, request, cancelled=None):
 def models(own, peer, valid, cancelled=None):
     response = _request(own, peer, valid, {'action': 'models'}, cancelled)
     value = response.get('models')
-    if (set(response) != {'models'} or not isinstance(value, list)
-            or not all(model in _MODELS for model in value)):
-        raise RuntimeError(_FAILED)
-    return value
+    session = response.get('session')
+    if response == {'models': [], 'session': ''}:
+        return [], ''
+    if (set(response) != {'models', 'session'} or not isinstance(value, list)
+            or len(value) != 1 or value[0] not in _MODELS or not _session(session)):
+        raise RuntimeError('Model discovery failed. Check your coordinator approval.')
+    return value, session
 
 
-def complete(own, peer, valid, model, messages, cancelled=None):
-    response = _request(own, peer, valid, dict(action='chat', model=model, messages=messages), cancelled)
+def complete(own, peer, valid, model, messages, session, cancelled=None):
+    request = dict(action='chat', model=model, messages=messages, session=session)
+    response = _request(own, peer, valid, request, cancelled)
     if set(response) != {'reply'} or not isinstance(response['reply'], str):
-        raise RuntimeError(_FAILED)
+        raise RuntimeError('Request declined or unavailable. Reconnect if the host changed.')
     return response['reply']
 
 
-@contextlib.contextmanager
-def serve(own, peer, token, valid):
-    """Serve only this IP pair. Closing the context terminates live sessions."""
-    source, allowed = _addresses(own, peer)
+def _job(sock, request, token, stop):
+    # Never retry an inference. Detect coordinator loss while waiting on review.
+    finished = threading.Event()
+    result = {'error': _FAILED}
 
-    if not re.fullmatch(r'[a-zA-Z0-9_-]{43}', token) or not valid():
-        raise RuntimeError('Caller identity changed or access was revoked.')
-    stop = threading.Event()
-    lock = threading.Lock()
-    active = {}
-
-    def worker(client):
+    def run():
+        nonlocal result
         try:
-            with client:
-                _handle(client, token, valid, stop)
+            if not stop.is_set():
+                result = _local(request, token)
         except Exception:
-            # Closed connections and unavailable identity checks both fail closed.
             pass
         finally:
-            with lock:
-                active.pop(client, None)
+            finished.set()
 
-    def listen():
-        while not stop.is_set():
-            try:
-                client, addr = server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            with lock:
-                if addr[0] != allowed or len(active) >= 8 or stop.is_set():
-                    client.close()
-                    continue
-                thread = threading.Thread(target=worker, args=(client,), daemon=True)
-                active[client] = thread
-                thread.start()
+    threading.Thread(target=run, daemon=True).start()
+    while not finished.wait(.2):
+        # No other frame is allowed until a reply has been sent.
+        if stop.is_set() or select.select([sock], [], [], 0)[0]:
+            raise ConnectionAbortedError()
+    return result
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        server.bind((source, WIRE))
-        server.listen(8)
-        server.settimeout(.3)
-        listener = threading.Thread(target=listen, daemon=True)
-        listener.start()
+
+@contextlib.contextmanager
+def connect_host(own, peer, token, valid, stop, notify):
+    source, remote = _addresses(own, peer)
+
+    def check():
+        if stop.is_set() or not valid() or stop.is_set():
+            raise RuntimeError(_CHANGED)
+
+    check()
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{43}', token):
+        raise RuntimeError('Invalid local gateway credential.')
+    try:
+        available = _local({'action': 'models'}, token).get('models', [])
+    except Exception:
+        available = []
+    if len(available) != 1:
+        raise RuntimeError('The local gateway must offer exactly one supported model.')
+    model = available[0]
+    check()
+    with socket.create_connection((remote, WIRE), timeout=6, source_address=(source, 0)) as sock:
+        check()
+        _send(sock, {'action': 'register', 'model': model}, pool.MAX_REQUEST)
         try:
-            yield server.getsockname()[1]
+            ack = _receive(sock, 4096, 20, stop)
+        except (OSError, ValueError, RecursionError):
+            ack = {}
+        if set(ack) != {'registered'} or ack['registered'] is not True:
+            raise RuntimeError('Registration failed. Check coordinator approval and other active hosts.')
+        check()
+
+        def receive():
+            try:
+                while not stop.is_set():
+                    request = _receive(sock, pool.MAX_REQUEST, 45, stop)
+                    check()
+                    if request == {'action': 'ping'}:
+                        result = {'pong': True}
+                    elif request.get('model') == model and _allowed(request):
+                        result = _job(sock, request, token, stop)
+                        check()
+                    else:
+                        _send(sock, {'error': _INVALID}, pool.MAX_RESULT)
+                        return
+                    _send(sock, result, pool.MAX_RESULT)
+            except Exception:
+                pass
+            finally:
+                if not stop.is_set():
+                    stop.set()
+                    notify('Coordinator connection lost. Reconnect to resume hosting.')
+
+        worker = threading.Thread(target=receive, daemon=True)
+        worker.start()
+        try:
+            yield model
         finally:
             stop.set()
-            server.close()
-            listener.join(1)
-            with lock:
-                remaining = list(active.items())
-            for client, _ in remaining:
-                with contextlib.suppress(OSError):
-                    client.shutdown(socket.SHUT_RDWR)
-                client.close()
-            deadline = time.monotonic() + 2
-            for _, thread in remaining:
-                thread.join(max(0, deadline - time.monotonic()))
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            worker.join(2)

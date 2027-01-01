@@ -17,26 +17,28 @@ if errorlevel 1 (
 )
 echo QwenPool 0.1.6-rc2  /  private pilot
 echo.
+echo C  Run the desktop coordinator
 echo L  Chat on this PC
-echo H  Host a model and approve devices
-echo J  Connect to an approved host
+echo H  Register a model with the coordinator
+echo J  Chat through a coordinator
 echo.
 echo Advanced tools
 echo 1  Run automated local checks
 echo 2  Try chat with a disposable simulated model
-echo 3  Run coordinator
+echo 3  Run legacy loopback coordinator
 echo 4  Host a dedicated keyed llama.cpp server with idle checks
 echo 5  Run a synthetic model server for the multi-PC test
 echo 6  Host the synthetic model for the multi-PC test
 echo 7  Test an approved caller tunnel to the demo worker
 echo 8  Exit
 echo.
-choice /C 12345678LHJ /N /M "Choose a letter or number: "
+choice /C 12345678LHJC /N /M "Choose a letter or number: "
 set "PICK=%errorlevel%"
 if "%PICK%"=="8" exit /b 0
 set "MODE="
 if "%PICK%"=="9" set "MODE=local"
 if "%PICK%"=="10" set "MODE=share"
+if "%PICK%"=="12" set "MODE=hub"
 if "%PICK%"=="11" set "MODE=join"
 if "%PICK%"=="1" set "MODE=check"
 if "%PICK%"=="2" set "MODE=demo"

@@ -1,10 +1,10 @@
-# Windows PowerShell 5.1+ | QwenPool Devices
+# Windows PowerShell 5.1+ | QwenPool Coordinator
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Host','User','Check')] [string]$Role
+    [Parameter(Mandatory=$true)][ValidateSet('Host','User','Coordinator','Check')] [string]$Role
 )
 $ErrorActionPreference = 'Stop'
-$expected = '4776e972a015152685341a5d251f29b9a25166d59dcf7e47c6657aa9de39f1bb'
-$archive = Join-Path $PSScriptRoot 'QwenPool-Devices.zip'
+$expected = 'e72733614aefbf5b14ef1998a662103c4f7d7bad9982c2062747ededea3c98c2'
+$archive = Join-Path $PSScriptRoot 'QwenPool-Coordinator.zip'
 function Find-PoolPython {
     foreach ($name in 'py.exe','python.exe') {
         $exe = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -24,7 +24,7 @@ function Request-PoolInstall($id,$site) {
     if ($LASTEXITCODE -ne 0) { throw "Installation incomplete. Visit $site and reopen this launcher." }
 }
 try {
-    Write-Host "QwenPool Devices  /  $Role" -ForegroundColor Cyan
+    Write-Host "QwenPool Coordinator  /  $Role" -ForegroundColor Cyan
     $python = Find-PoolPython
     if (!$python) {
         Request-PoolInstall 'Python.Python.3.12' 'https://www.python.org/downloads/windows/'
@@ -39,12 +39,12 @@ try {
     }
     $env:PYTHONNOUSERSITE = '1'
     $env:PYTHONPATH = ''
-    if (!(Test-Path -LiteralPath $archive)) { throw 'Extract the entire package. Keep QwenPool-Devices.zip beside this script.' }
+    if (!(Test-Path -LiteralPath $archive)) { throw 'Extract the entire package. Keep QwenPool-Coordinator.zip beside this script.' }
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
-        throw "Package verification failed. Replace $archive with the bundled Devices archive"
+        throw "Package verification failed. Replace $archive with the bundled Coordinator archive"
     }
     Write-Host 'Python and Tailscale found. Release checksum verified.'
-    $mode = @{Host='host-ui';User='devices';Check='check'}[$Role]
+    $mode = @{Coordinator='hub';Host='host-ui';User='devices';Check='check'}[$Role]
     if ($Role -ne 'Check') {
         while ($true) {
             $status = & $ts status --json | ConvertFrom-Json
