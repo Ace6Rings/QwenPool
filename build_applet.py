@@ -93,6 +93,7 @@ def main():
         '--hidden-import', 'demo_model',
         '--hidden-import', 'supervisor',
         '--hidden-import', 'tray',
+        '--hidden-import', 'direct_swarm',
     ]
     if sys.platform == 'win32':
         cmd += ['--noconsole', '--icon', str(ico_path)]

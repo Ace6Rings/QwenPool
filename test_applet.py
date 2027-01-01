@@ -73,5 +73,35 @@ class MetricsTests(unittest.TestCase):
         self.assertAlmostEqual(snap['avg_latency'], 0.5, places=3)
 
 
+class DirectSwarmTests(unittest.TestCase):
+    def test_direct_host_and_caller_no_coordinator(self):
+        import ipaddress
+        from unittest.mock import patch
+        import direct_swarm
+        import device_wire as wire
+
+        own = {'id': 'self-node', 'tail': 'team', 'ip': '127.0.0.1', 'user': '1', 'name': 'Ace'}
+        stop = threading.Event()
+
+        def fake_local(req, token):
+            if req['action'] == 'models':
+                return {'models': ['qwenpool/demo']}
+            return {'reply': 'direct-ok'}
+
+        with patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
+             patch.object(wire, '_local', side_effect=fake_local):
+            with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0) as (port, model):
+                self.assertEqual(model, 'qwenpool/demo')
+                routes = direct_swarm.discover_direct(own, [], port=port, include_self=True)
+                self.assertEqual(len(routes), 1)
+                mid, (rmodel, ip, rport, busy) = next(iter(routes.items()))
+                self.assertFalse(busy)
+                reply = direct_swarm.complete_direct(
+                    own['ip'], ip, rmodel, [{'role': 'user', 'content': 'ping'}], stop, port=rport
+                )
+                self.assertEqual(reply, 'direct-ok')
+                stop.set()
+
+
 if __name__ == '__main__':
     unittest.main()

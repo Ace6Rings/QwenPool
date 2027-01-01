@@ -20,10 +20,10 @@ umask 077
 RELEASE_TAG="v0.1.6-rc2.prototype.final"
 BASE_URL="https://github.com/Ace6Rings/QwenPool/releases/download/${RELEASE_TAG}"
 WIN_ZIP_NAME="QwenPool-Windows.zip"
-WIN_ZIP_SHA="0e6e7b59db36e3d0b2b3cbe4a9cb754ea536f1e32dbf5b28759f0c1600e68ed6"
+WIN_ZIP_SHA="6a06bdf87e8e6a07b6cc4f02822781cc056bafe57d0bedb4910d2c798cf05edc"
 LINUX_TAR_NAME="QwenPool-Linux.tar.gz"
-LINUX_TAR_SHA="67095c29422c0c3b68fbbf891e9822a31750346cd67c363b6c0a55468a443f57"
-COORD_ZIP_SHA="a64d6b3b631374f1494623b92352fba2a39be766b28b3c112ba3a78d3a60ed60"
+LINUX_TAR_SHA="692f88dcb923b969153cf8262797fc2f7cef8c29c8dd19187b4fbf1441010ddd"
+COORD_ZIP_SHA="dc1a21867e750fa3b6995915df057889dcf53253ff7396d9c990d6a6126d1ad9"
 
 # Colors when attached to a terminal
 if [[ -t 1 ]]; then

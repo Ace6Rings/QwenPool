@@ -82,6 +82,7 @@
     "tray.py",
     "applet.py",
     "build_applet.py",
-    "test_applet.py"
+    "test_applet.py",
+    "direct_swarm.py"
   ]
 }

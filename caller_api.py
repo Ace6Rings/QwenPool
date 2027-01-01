@@ -349,10 +349,14 @@ class Bridge:
                     continue
                 self._busy.add(target)
             try:
+                with self._metrics_lock:
+                    self._active_hosts.add(target)
                 return target, self.complete(target, messages)
             except Exception as exc:
                 last_exc = exc
             finally:
+                with self._metrics_lock:
+                    self._active_hosts.discard(target)
                 with self.lock:
                     self._busy.discard(target)
         raise last_exc or RuntimeError('All swarm hosts are busy or unavailable.')

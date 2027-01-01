@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""T3 Code-styled cross-platform QwenPool system tray applet (Windows & Linux)."""
+"""T3 Code-styled cross-platform QwenPool applet (Windows & Linux).
+
+- Three independent roles (Host, Caller, Coordinator) run simultaneously without
+  interrupting each other when switching tabs.
+- Caller requires NO coordinator: it discovers tailnet hosts directly, exposes
+  an OpenAI-compatible swarm proxy + unlimited API key generator + aggregate
+  analytics, and hides specific desktop identities.
+- Host works with one click (direct tailnet listener on TCP 18768, auto-approve
+  ON by default, optional model selector + live host analytics).
+- Coordinator is strictly for tailnet-owner administration.
+"""
 import argparse
 import json
 import multiprocessing
@@ -10,17 +20,20 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
-import time
 import webbrowser
 
 import caller_api
 import device_link
+import device_wire
+import direct_swarm
 import hub
 import hub_ui
 import identity
+import quickhost
 import supervisor
 import tray
 
@@ -43,7 +56,6 @@ BTN_GHOST_FG = '#e4e4e7'
 GREEN = '#22c55e'
 AMBER = '#f59e0b'
 RED = '#ef4444'
-BLUE = '#3b82f6'
 
 STATE_COLORS = {
     'idle': TEXT_DIM,
@@ -55,7 +67,7 @@ STATE_COLORS = {
 }
 STATE_LABELS = {
     'idle': 'IDLE',
-    'connecting': 'CONNECTING',
+    'connecting': 'STARTING',
     'reconnecting': 'RETRYING',
     'online': 'ONLINE',
     'stopping': 'STOPPING',
@@ -82,8 +94,8 @@ def _fonts():
     return 'DejaVu Sans', 'DejaVu Sans Mono'
 
 
-def _curl_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
-    body = json.dumps({'model': model_id, 'messages': [{'role': 'user', 'content': 'Hello from QwenPool'}]})
+def _curl_snippet(url, api_key='<YOUR_API_KEY>'):
+    body = json.dumps({'model': caller_api.AUTO_MODEL, 'messages': [{'role': 'user', 'content': 'Hello from QwenPool'}]})
     return (
         f'curl {url}/chat/completions \\\n'
         f'  -H "Authorization: Bearer {api_key}" \\\n'
@@ -92,27 +104,26 @@ def _curl_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
     )
 
 
-def _opencode_snippet(url, model_ids, api_key='<YOUR_API_KEY>'):
-    models = {m: {'name': f'QwenPool {m}'} for m in model_ids}
+def _opencode_snippet(url, api_key='<YOUR_API_KEY>'):
     return json.dumps({
         '$schema': 'https://opencode.ai/config.json',
         'provider': {
             'qwenpool': {
                 'npm': '@ai-sdk/openai-compatible',
-                'name': 'QwenPool (Swarm)',
+                'name': 'QwenPool Swarm',
                 'options': {'baseURL': url, 'apiKey': api_key},
-                'models': models,
+                'models': {caller_api.AUTO_MODEL: {'name': 'QwenPool Swarm (auto)'}},
             }
         },
     }, indent=2)
 
 
-def _python_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
+def _python_snippet(url, api_key='<YOUR_API_KEY>'):
     return (
         'from openai import OpenAI\n\n'
         f'client = OpenAI(base_url="{url}", api_key="{api_key}")\n'
         'resp = client.chat.completions.create(\n'
-        f'    model="{model_id}",\n'
+        f'    model="{caller_api.AUTO_MODEL}",\n'
         '    messages=[{"role": "user", "content": "Hello!"}],\n'
         ')\n'
         'print(resp.choices[0].message.content)'
@@ -120,9 +131,8 @@ def _python_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
 
 
 def _card(parent, bg=BG_CARD, pad=(12, 10)):
-    frame = tk.Frame(parent, bg=bg, highlightbackground=BORDER, highlightthickness=1,
-                     padx=pad[0], pady=pad[1])
-    return frame
+    return tk.Frame(parent, bg=bg, highlightbackground=BORDER, highlightthickness=1,
+                    padx=pad[0], pady=pad[1])
 
 
 def _flat_btn(parent, text, command, *, primary=False, danger=False, font=None, padx=12, pady=6):
@@ -150,64 +160,70 @@ class QwenPoolApplet:
         win.configure(bg=BG_APP)
         self._configure_ttk()
 
-        # State
-        self.role = tk.StringVar(value=initial_role if initial_role in ('host', 'user', 'coordinator') else 'user')
+        # Active tab (switching NEVER stops other roles!)
+        self.active_role = initial_role if initial_role in ('host', 'user', 'coordinator') else 'user'
         self.auto_reconnect = tk.BooleanVar(value=True)
         self.close_to_tray = tk.BooleanVar(value=True)
         self.auto_approve_var = tk.BooleanVar(value=True)
         self.auto_approve_event = threading.Event()
         self.auto_approve_event.set()
         self.real_llama = tk.BooleanVar(value=False)
-        self.selected_model_label = 'qwenpool/demo (synthetic)'
+        self.selected_model_label = 'demo'
         self.selected_model_path = ''
-        self.all_hosts = tk.BooleanVar(value=False)
         self.allow_tailnet_var = tk.BooleanVar(value=True)
-        # Live analytics counters
-        self.host_reqs = 0
-        self.host_errors = 0
-        self.host_latency_sum = 0.0
-        self.host_active = 0
-        self.host_pending_ts = {}
-        self.chat_reqs = 0
-        self.chat_errors = 0
-        self.chat_latency_sum = 0.0
-        self.chat_tokens = 0
-        self.chat_calling = set()
 
         self.own = None
-        self.store = None
-        self.devices = {}
-        self.active_peer = None
+        self.peers = []
         self.scanning = False
         self.quitting = False
         self.hidden = False
+        self._ts_logging_in = False
+        self._ts_next_poll = 0.0
 
         self.events = queue.Queue()
         self.scans = queue.Queue()
         self.tray_actions = queue.Queue()
-        self.answers = queue.Queue()
+        self.host_answers = queue.Queue()
 
+        # Direct Caller API bridge (no coordinator required!)
         self.bridge = None
-        self.key_window = None
-        self.route_ids = []
-        self.host_busy = {}
-        self.transcripts = {}
-        self.all_transcript = []
-        self.connected = False
-        self.sup_state = 'idle'
-        self.sup_detail = ''
-        self.last_tray_state = None
+        self.caller_routes_lock = threading.Lock()
+        self.caller_routes = {}
+        self.caller_host_count = 0
+        self.caller_proxy_bind = tk.StringVar(value='127.0.0.1')
+        self.caller_proxy_port = tk.StringVar(value='18767')
+        self.caller_key_label = tk.StringVar(value='')
+        self._caller_next_refresh = 0.0
 
+        # Host analytics
+        self.host_reqs = 0
+        self.host_latency_sum = 0.0
+
+        # Coordinator admin state (owner only)
         self.coord_directory = None
         self.coord_broker = None
         self.coord_rows = {}
         self.coord_role_filter = tk.StringVar(value='host')
 
-        self.supervisor = supervisor.SessionSupervisor(
-            self._run_session,
-            on_event=lambda k, d: self.events.put((k, d)),
-            auto_reconnect=True,
-        )
+        # 3 INDEPENDENT supervisors so all 3 roles can run concurrently!
+        self.supervisors = {
+            'host': supervisor.SessionSupervisor(
+                self._run_host_session,
+                on_event=lambda k, d: self.events.put(('sup', ('host', k, d))),
+                auto_reconnect=True,
+            ),
+            'user': supervisor.SessionSupervisor(
+                self._run_caller_session,
+                on_event=lambda k, d: self.events.put(('sup', ('user', k, d))),
+                auto_reconnect=True,
+            ),
+            'coordinator': supervisor.SessionSupervisor(
+                self._run_coord_session,
+                on_event=lambda k, d: self.events.put(('sup', ('coordinator', k, d))),
+                auto_reconnect=True,
+            ),
+        }
+        self.last_tray_state = None
 
         self.tray = tray.create_tray(lambda act: self.tray_actions.put(act)) if enable_tray else tray.NullTray()
         if not self.tray.available:
@@ -216,10 +232,10 @@ class QwenPoolApplet:
         self._build_ui()
         win.protocol('WM_DELETE_WINDOW', self._on_close)
 
-        width = min(int(1140 * self.scale), max(880, win.winfo_screenwidth() - 40))
-        height = min(int(740 * self.scale), max(600, win.winfo_screenheight() - 80))
+        width = min(int(1080 * self.scale), max(860, win.winfo_screenwidth() - 40))
+        height = min(int(720 * self.scale), max(580, win.winfo_screenheight() - 80))
         win.geometry(f'{width}x{height}')
-        win.minsize(min(width, int(900 * self.scale)), min(height, int(600 * self.scale)))
+        win.minsize(min(width, int(860 * self.scale)), min(height, int(560 * self.scale)))
 
         self._apply_role_view()
         self.scan_peers()
@@ -233,77 +249,34 @@ class QwenPoolApplet:
             style.theme_use('clam')
         except tk.TclError:
             pass
-        style.configure(
-            'Dark.Treeview',
-            background=BG_CARD, foreground=TEXT, fieldbackground=BG_CARD,
-            borderwidth=0, relief='flat', rowheight=int(26 * self.scale),
-            font=(self.ui_font, 9),
-        )
-        style.configure(
-            'Dark.Treeview.Heading',
-            background=BG_SIDEBAR, foreground=TEXT_MUTED, relief='flat',
-            borderwidth=0, font=(self.ui_font, 8, 'bold'),
-        )
-        style.map(
-            'Dark.Treeview',
-            background=[('selected', BG_HOVER)],
-            foreground=[('selected', TEXT)],
-        )
-        style.configure(
-            'Dark.TCombobox',
-            fieldbackground=BG_INPUT, background=BG_INPUT, foreground=TEXT,
-            arrowcolor=TEXT_MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
-        )
-        style.map(
-            'Dark.TCombobox',
-            fieldbackground=[('readonly', BG_INPUT), ('disabled', BG_SIDEBAR)],
-            foreground=[('readonly', TEXT), ('disabled', TEXT_DIM)],
-        )
-        style.configure(
-            'Dark.TEntry',
-            fieldbackground=BG_INPUT, foreground=TEXT, insertcolor=TEXT,
-            bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
-        )
-        style.configure(
-            'Dark.TCheckbutton',
-            background=BG_CARD, foreground=TEXT_MUTED, font=(self.ui_font, 9),
-        )
-        style.map(
-            'Dark.TCheckbutton',
-            background=[('active', BG_CARD)],
-            foreground=[('active', TEXT), ('selected', TEXT)],
-        )
-        style.configure(
-            'Sidebar.TCheckbutton',
-            background=BG_SIDEBAR, foreground=TEXT_MUTED, font=(self.ui_font, 9),
-        )
-        style.map(
-            'Sidebar.TCheckbutton',
-            background=[('active', BG_SIDEBAR)],
-            foreground=[('active', TEXT), ('selected', TEXT)],
-        )
-        style.configure(
-            'Dark.TRadiobutton',
-            background=BG_CARD, foreground=TEXT_MUTED, font=(self.ui_font, 9),
-        )
-        style.map(
-            'Dark.TRadiobutton',
-            background=[('active', BG_CARD)],
-            foreground=[('active', TEXT), ('selected', TEXT)],
-        )
-        style.configure(
-            'Dark.Vertical.TScrollbar',
-            background=BG_INPUT, troughcolor=BG_SIDEBAR, bordercolor=BG_SIDEBAR,
-            arrowcolor=TEXT_DIM,
-        )
+        style.configure('Dark.Treeview', background=BG_CARD, foreground=TEXT, fieldbackground=BG_CARD,
+                        borderwidth=0, relief='flat', rowheight=int(25 * self.scale), font=(self.ui_font, 9))
+        style.configure('Dark.Treeview.Heading', background=BG_SIDEBAR, foreground=TEXT_MUTED,
+                        relief='flat', borderwidth=0, font=(self.ui_font, 8, 'bold'))
+        style.map('Dark.Treeview', background=[('selected', BG_HOVER)], foreground=[('selected', TEXT)])
+        style.configure('Dark.TCombobox', fieldbackground=BG_INPUT, background=BG_INPUT, foreground=TEXT,
+                        arrowcolor=TEXT_MUTED, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
+        style.map('Dark.TCombobox', fieldbackground=[('readonly', BG_INPUT), ('disabled', BG_SIDEBAR)],
+                  foreground=[('readonly', TEXT), ('disabled', TEXT_DIM)])
+        style.configure('Dark.TEntry', fieldbackground=BG_INPUT, foreground=TEXT, insertcolor=TEXT,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
+        style.configure('Dark.TCheckbutton', background=BG_CARD, foreground=TEXT_MUTED, font=(self.ui_font, 9))
+        style.map('Dark.TCheckbutton', background=[('active', BG_CARD)],
+                  foreground=[('active', TEXT), ('selected', TEXT)])
+        style.configure('Sidebar.TCheckbutton', background=BG_SIDEBAR, foreground=TEXT_MUTED, font=(self.ui_font, 9))
+        style.map('Sidebar.TCheckbutton', background=[('active', BG_SIDEBAR)],
+                  foreground=[('active', TEXT), ('selected', TEXT)])
+        style.configure('Dark.TRadiobutton', background=BG_CARD, foreground=TEXT_MUTED, font=(self.ui_font, 9))
+        style.map('Dark.TRadiobutton', background=[('active', BG_CARD)],
+                  foreground=[('active', TEXT), ('selected', TEXT)])
 
     def _build_ui(self):
         root = self.win
         root.columnconfigure(1, weight=1)
         root.rowconfigure(0, weight=1)
 
-        # ---- Left Rail (T3 Code sidebar) ----
-        sidebar = tk.Frame(root, bg=BG_SIDEBAR, width=int(258 * self.scale),
+        # ---- Left Rail ----
+        sidebar = tk.Frame(root, bg=BG_SIDEBAR, width=int(252 * self.scale),
                            highlightbackground=BORDER, highlightthickness=1)
         sidebar.grid(row=0, column=0, sticky='ns')
         sidebar.grid_propagate(False)
@@ -320,71 +293,57 @@ class QwenPoolApplet:
 
         tk.Frame(sidebar, bg=BORDER, height=1).pack(fill='x')
 
-        # Role switcher
-        role_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=10)
+        # Independent Role Tabs (all 3 can stay online concurrently!)
+        role_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=12)
         role_wrap.pack(fill='x')
-        tk.Label(role_wrap, text='ROLE', bg=BG_SIDEBAR, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 5))
-        seg = tk.Frame(role_wrap, bg=BG_APP, highlightbackground=BORDER, highlightthickness=1, padx=2, pady=2)
-        seg.pack(fill='x')
+        tk.Label(role_wrap, text='ROLES  (RUN ALL 3 AT ONCE)', bg=BG_SIDEBAR, fg=TEXT_DIM,
+                 font=(self.mono_font, 7, 'bold')).pack(anchor='w', pady=(0, 6))
         self.role_btns = {}
-        for key, label in (('host', 'Host'), ('user', 'Caller'), ('coordinator', 'Coord')):
-            btn = tk.Button(
-                seg, text=label, command=lambda k=key: self.switch_role(k),
-                bg=BG_APP, fg=TEXT_MUTED, relief='flat', bd=0, cursor='hand2',
-                font=(self.ui_font, 9, 'bold'), pady=5,
-                activebackground=BG_HOVER, activeforeground=TEXT,
-            )
-            btn.pack(side='left', fill='x', expand=True)
-            self.role_btns[key] = btn
+        self.role_dots = {}
+        for key, label, desc in (
+            ('user', 'Caller API', 'Keys & analytics'),
+            ('host', 'Host Model', 'Serve the swarm'),
+            ('coordinator', 'Coordinator', 'Owner admin'),
+        ):
+            row = tk.Frame(role_wrap, bg=BG_SIDEBAR, cursor='hand2',
+                           highlightbackground=BORDER, highlightthickness=1, padx=10, pady=7)
+            row.pack(fill='x', pady=(0, 6))
+            dot = tk.Label(row, text='●', bg=BG_SIDEBAR, fg=TEXT_DIM, font=(self.ui_font, 9))
+            dot.pack(side='left', padx=(0, 8))
+            col = tk.Frame(row, bg=BG_SIDEBAR)
+            col.pack(side='left', fill='x', expand=True)
+            t = tk.Label(col, text=label, bg=BG_SIDEBAR, fg=TEXT, font=(self.ui_font, 9, 'bold'), anchor='w')
+            t.pack(fill='x')
+            s = tk.Label(col, text=desc, bg=BG_SIDEBAR, fg=TEXT_DIM, font=(self.mono_font, 7), anchor='w')
+            s.pack(fill='x')
+            for w in (row, dot, col, t, s):
+                w.bind('<Button-1>', lambda _e, k=key: self.switch_role(k))
+            self.role_btns[key] = (row, col, t, s)
+            self.role_dots[key] = dot
 
-        # This device card
+        # This device + Tailscale login card
         dev_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=4)
         dev_wrap.pack(fill='x')
-        dev_card = _card(dev_wrap, bg=BG_CARD, pad=(10, 8))
+        dev_card = _card(dev_wrap, bg=BG_CARD, pad=(10, 9))
         dev_card.pack(fill='x')
-        tk.Label(dev_card, text='THIS DEVICE', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 7, 'bold')).pack(anchor='w')
+        hdr = tk.Frame(dev_card, bg=BG_CARD)
+        hdr.pack(fill='x')
+        tk.Label(hdr, text='THIS DEVICE', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 7, 'bold')).pack(side='left')
+        tk.Button(hdr, text='↻', command=self.scan_peers, bg=BG_CARD, fg=TEXT_MUTED,
+                  activebackground=BG_HOVER, activeforeground=TEXT, relief='flat', bd=0,
+                  cursor='hand2', font=(self.ui_font, 9, 'bold'), padx=3).pack(side='right')
         self.dev_name = tk.Label(dev_card, text='Checking Tailscale...', bg=BG_CARD, fg=TEXT,
                                  font=(self.ui_font, 10, 'bold'), anchor='w')
-        self.dev_name.pack(fill='x', pady=(2, 0))
+        self.dev_name.pack(fill='x', pady=(3, 0))
         self.dev_meta = tk.Label(dev_card, text='—', bg=BG_CARD, fg=TEXT_MUTED,
                                  font=(self.mono_font, 8), anchor='w')
         self.dev_meta.pack(fill='x')
         self.ts_login_btn = _flat_btn(dev_card, 'Sign in to Tailscale', self.sign_in_tailscale,
                                       primary=True, font=(self.ui_font, 8, 'bold'), padx=8, pady=4)
-        self.ts_login_btn.pack(fill='x', pady=(6, 0))
-        self.ts_login_btn.pack_forget()
-        self._ts_logging_in = False
-        self._ts_next_poll = 0.0
 
-        # Tailnet peers list
-        peers_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=10)
-        peers_wrap.pack(fill='both', expand=True)
-        peers_hdr = tk.Frame(peers_wrap, bg=BG_SIDEBAR)
-        peers_hdr.pack(fill='x', pady=(0, 5))
-        tk.Label(peers_hdr, text='TAILNET COORDINATORS', bg=BG_SIDEBAR, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        self.refresh_peers_btn = tk.Button(
-            peers_hdr, text='↻', command=self.scan_peers, bg=BG_SIDEBAR, fg=TEXT_MUTED,
-            activebackground=BG_HOVER, activeforeground=TEXT, relief='flat', bd=0,
-            cursor='hand2', font=(self.ui_font, 10, 'bold'), padx=4,
-        )
-        self.refresh_peers_btn.pack(side='right')
-        peer_frame = tk.Frame(peers_wrap, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-        peer_frame.pack(fill='both', expand=True)
-        self.peer_tree = ttk.Treeview(peer_frame, columns=('state',), show='tree', selectmode='browse',
-                                      style='Dark.Treeview', height=5)
-        self.peer_tree.column('#0', width=int(155 * self.scale))
-        self.peer_tree.column('state', width=int(62 * self.scale), anchor='e')
-        self.peer_tree.tag_configure('online', foreground=TEXT)
-        self.peer_tree.tag_configure('offline', foreground=TEXT_DIM)
-        self.peer_tree.tag_configure('denied', foreground=RED)
-        self.peer_tree.pack(fill='both', expand=True)
-        self.peer_tree.bind('<<TreeviewSelect>>', lambda _e: self._on_peer_selected())
-        self.peer_sel_label = tk.Label(peers_wrap, text='No device selected', bg=BG_SIDEBAR,
-                                       fg=TEXT_DIM, font=(self.mono_font, 8), anchor='w')
-        self.peer_sel_label.pack(fill='x', pady=(5, 0))
+        # Spacer
+        tk.Frame(sidebar, bg=BG_SIDEBAR).pack(fill='both', expand=True)
 
         # Stability & Tray footer
         tk.Frame(sidebar, bg=BORDER, height=1).pack(fill='x')
@@ -398,9 +357,6 @@ class QwenPoolApplet:
         if self.tray.available:
             ttk.Checkbutton(foot, text='Keep alive in tray on close', variable=self.close_to_tray,
                             style='Sidebar.TCheckbutton').pack(anchor='w', pady=(2, 0))
-        else:
-            tk.Label(foot, text='Tray unavailable (window mode)', bg=BG_SIDEBAR, fg=TEXT_DIM,
-                     font=(self.mono_font, 7)).pack(anchor='w', pady=(2, 0))
         tel_row = tk.Frame(foot, bg=BG_SIDEBAR)
         tel_row.pack(fill='x', pady=(8, 0))
         self.uptime_lbl = tk.Label(tel_row, text='UP 00:00', bg=BG_INPUT, fg=TEXT_MUTED,
@@ -416,22 +372,20 @@ class QwenPoolApplet:
         main.columnconfigure(0, weight=1)
         main.rowconfigure(1, weight=1)
 
-        # Header bar
         header = tk.Frame(main, bg=BG_APP, padx=18, pady=12,
                           highlightbackground=BORDER, highlightthickness=1)
         header.grid(row=0, column=0, sticky='ew')
         title_box = tk.Frame(header, bg=BG_APP)
         title_box.pack(side='left', fill='x', expand=True)
-        self.hdr_title = tk.Label(title_box, text='Caller', bg=BG_APP, fg=TEXT,
+        self.hdr_title = tk.Label(title_box, text='Caller API', bg=BG_APP, fg=TEXT,
                                   font=(self.ui_font, 14, 'bold'), anchor='w')
         self.hdr_title.pack(anchor='w')
-        self.hdr_sub = tk.Label(title_box, text='Multi-host chat, swarm routing & local OpenAI proxy',
-                                bg=BG_APP, fg=TEXT_MUTED, font=(self.ui_font, 9), anchor='w')
+        self.hdr_sub = tk.Label(title_box, text='', bg=BG_APP, fg=TEXT_MUTED, font=(self.ui_font, 9), anchor='w')
         self.hdr_sub.pack(anchor='w')
 
         hdr_btns = tk.Frame(header, bg=BG_APP)
         hdr_btns.pack(side='right')
-        self.primary_btn = _flat_btn(hdr_btns, 'Connect', self.start_active,
+        self.primary_btn = _flat_btn(hdr_btns, 'Start', self.start_active,
                                      primary=True, font=(self.ui_font, 9, 'bold'), padx=14, pady=6)
         self.primary_btn.pack(side='left', padx=(0, 6))
         self.restart_btn = _flat_btn(hdr_btns, 'Restart', self.restart_active,
@@ -444,32 +398,156 @@ class QwenPoolApplet:
             _flat_btn(hdr_btns, 'Tray', self.hide_to_tray,
                       font=(self.ui_font, 9), padx=10, pady=6).pack(side='left')
 
-        # Stacked role content frames
         self.content = tk.Frame(main, bg=BG_APP, padx=18, pady=14)
         self.content.grid(row=1, column=0, sticky='nsew')
         self.content.columnconfigure(0, weight=1)
         self.content.rowconfigure(0, weight=1)
 
-        self.host_frame = self._build_host_view(self.content)
         self.user_frame = self._build_user_view(self.content)
+        self.host_frame = self._build_host_view(self.content)
         self.coord_frame = self._build_coord_view(self.content)
 
-        # Bottom status bar
         status_bar = tk.Frame(main, bg=BG_SIDEBAR, padx=18, pady=6,
                               highlightbackground=BORDER, highlightthickness=1)
         status_bar.grid(row=2, column=0, sticky='ew')
-        self.status_var = tk.StringVar(value='Ready. All devices inside your Tailscale network connect without approval.')
+        self.status_var = tk.StringVar(value='Ready. Switching tabs never stops active roles.')
         tk.Label(status_bar, textvariable=self.status_var, bg=BG_SIDEBAR, fg=TEXT_MUTED,
                  font=(self.mono_font, 8), anchor='w').pack(side='left', fill='x', expand=True)
         tk.Label(status_bar, text='TAILNET AUTO-ALLOW', bg=BG_INPUT, fg=GREEN,
                  font=(self.mono_font, 7, 'bold'), padx=6, pady=2).pack(side='right')
 
+    def _metric_card(self, parent, col, label, value):
+        card = _card(parent, pad=(12, 9))
+        card.grid(row=0, column=col, sticky='ew', padx=(0 if col == 0 else 8, 0))
+        tk.Label(card, text=label, bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 7, 'bold')).pack(anchor='w')
+        var = tk.StringVar(value=value)
+        tk.Label(card, textvariable=var, bg=BG_CARD, fg=TEXT,
+                 font=(self.ui_font, 11, 'bold')).pack(anchor='w', pady=(2, 0))
+        return var
+
+    # ---- CALLER VIEW: Analytics + Proxy + Unlimited API Key Generator ONLY (no desktop list!) ----
+    def _build_user_view(self, parent):
+        frame = tk.Frame(parent, bg=BG_APP)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(3, weight=1)
+
+        # Analytics strip (aggregate swarm counts only — zero specific desktops!)
+        metrics = tk.Frame(frame, bg=BG_APP)
+        metrics.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+        for i in range(6):
+            metrics.columnconfigure(i, weight=1)
+        self.caller_m_hosts = self._metric_card(metrics, 0, 'SWARM HOSTS', '0')
+        self.caller_m_calling = self._metric_card(metrics, 1, 'CALLING NOW', '0')
+        self.caller_m_reqs = self._metric_card(metrics, 2, 'REQUESTS', '0')
+        self.caller_m_lat = self._metric_card(metrics, 3, 'AVG LATENCY', '—')
+        self.caller_m_tok = self._metric_card(metrics, 4, 'EST. TOKENS', '0')
+        self.caller_m_err = self._metric_card(metrics, 5, 'ERRORS', '0')
+
+        # OpenAI Swarm Proxy card
+        pcard = _card(frame, pad=(14, 12))
+        pcard.grid(row=1, column=0, sticky='ew', pady=(0, 12))
+        phdr = tk.Frame(pcard, bg=BG_CARD)
+        phdr.pack(fill='x', pady=(0, 8))
+        tk.Label(phdr, text='OPENAI SWARM PROXY  (NO COORDINATOR REQUIRED)', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        self.proxy_status_lbl = tk.Label(phdr, text='○ STOPPED', bg=BG_CARD, fg=TEXT_DIM,
+                                         font=(self.mono_font, 8, 'bold'))
+        self.proxy_status_lbl.pack(side='right')
+
+        urow = tk.Frame(pcard, bg=BG_CARD)
+        urow.pack(fill='x', pady=(0, 8))
+        tk.Label(urow, text='BASE URL', width=9, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        self.url_ent = ttk.Entry(urow, style='Dark.TEntry', font=(self.mono_font, 9))
+        self.url_ent.insert(0, 'http://127.0.0.1:18767/v1')
+        self.url_ent.configure(state='readonly')
+        self.url_ent.pack(side='left', fill='x', expand=True, padx=6)
+        self.url_copy_btn = _flat_btn(urow, 'Copy URL', lambda: self._copy(self.url_ent.get(), self.url_copy_btn, 'Copy URL'),
+                                      font=(self.ui_font, 8), padx=10, pady=3)
+        self.url_copy_btn.pack(side='right')
+
+        prow = tk.Frame(pcard, bg=BG_CARD)
+        prow.pack(fill='x')
+        tk.Label(prow, text='MODEL ID', width=9, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        ment = ttk.Entry(prow, style='Dark.TEntry', width=18, font=(self.mono_font, 9))
+        ment.insert(0, caller_api.AUTO_MODEL)
+        ment.configure(state='readonly')
+        ment.pack(side='left', padx=(6, 12))
+        tk.Label(prow, text='BIND', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        self.bind_combo = ttk.Combobox(prow, textvariable=self.caller_proxy_bind, values=['127.0.0.1'],
+                                       state='readonly', style='Dark.TCombobox', width=15, font=(self.mono_font, 9))
+        self.bind_combo.pack(side='left', padx=(6, 10))
+        tk.Label(prow, text='PORT', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        ttk.Entry(prow, textvariable=self.caller_proxy_port, style='Dark.TEntry', width=7,
+                  font=(self.mono_font, 9)).pack(side='left', padx=(6, 10))
+        _flat_btn(prow, 'Refresh swarm', self.refresh_direct_swarm,
+                  font=(self.ui_font, 8), padx=10, pady=3).pack(side='right')
+
+        # API Key Generator card
+        gcard = _card(frame, pad=(14, 12))
+        gcard.grid(row=2, column=0, sticky='ew', pady=(0, 12))
+        tk.Label(gcard, text='GENERATE API KEY  (UNLIMITED FULL-SWARM ACCESS)', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 8))
+        grow = tk.Frame(gcard, bg=BG_CARD)
+        grow.pack(fill='x')
+        ttk.Entry(grow, textvariable=self.caller_key_label, style='Dark.TEntry',
+                  font=(self.ui_font, 9)).pack(side='left', fill='x', expand=True, padx=(0, 10))
+        self.gen_key_btn = _flat_btn(grow, 'Generate API key', self.generate_api_key,
+                                     primary=True, font=(self.ui_font, 9, 'bold'), padx=14, pady=5)
+        self.gen_key_btn.pack(side='right')
+
+        # Active Keys table
+        kcard = _card(frame, pad=(14, 12))
+        kcard.grid(row=3, column=0, sticky='nsew', pady=(0, 10))
+        tk.Label(kcard, text='ACTIVE API KEYS', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 6))
+        self.keys_tree = ttk.Treeview(kcard, columns=('id', 'access', 'uses', 'time'),
+                                      selectmode='browse', style='Dark.Treeview', height=6)
+        self.keys_tree.heading('#0', text='Label')
+        self.keys_tree.heading('id', text='Key ID')
+        self.keys_tree.heading('access', text='Access')
+        self.keys_tree.heading('uses', text='Uses')
+        self.keys_tree.heading('time', text='Created / Last Used')
+        self.keys_tree.column('#0', width=int(180 * self.scale))
+        self.keys_tree.column('id', width=int(120 * self.scale))
+        self.keys_tree.column('access', width=int(110 * self.scale), anchor='center')
+        self.keys_tree.column('uses', width=int(65 * self.scale), anchor='center')
+        self.keys_tree.column('time', width=int(130 * self.scale), anchor='center')
+        self.keys_tree.pack(fill='both', expand=True)
+
+        kbtns = tk.Frame(kcard, bg=BG_CARD)
+        kbtns.pack(fill='x', pady=(8, 0))
+        _flat_btn(kbtns, 'Revoke selected', self.revoke_selected_key,
+                  danger=True, font=(self.ui_font, 8, 'bold'), padx=10, pady=4).pack(side='left')
+        _flat_btn(kbtns, 'Revoke all', self.revoke_all_keys,
+                  danger=True, font=(self.ui_font, 8), padx=10, pady=4).pack(side='left', padx=6)
+
+        # Snippets row
+        srow = tk.Frame(frame, bg=BG_APP)
+        srow.grid(row=4, column=0, sticky='ew')
+        tk.Label(srow, text='SNIPPETS', bg=BG_APP, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left', padx=(0, 8))
+        bc = _flat_btn(srow, 'Copy cURL', lambda: self._copy(_curl_snippet(self._current_url()), bc, 'Copy cURL'),
+                       font=(self.ui_font, 8), padx=9, pady=4)
+        bc.pack(side='left', padx=(0, 6))
+        bo = _flat_btn(srow, 'Copy OpenCode JSON', lambda: self._copy(_opencode_snippet(self._current_url()), bo, 'Copy OpenCode JSON'),
+                       font=(self.ui_font, 8), padx=9, pady=4)
+        bo.pack(side='left', padx=(0, 6))
+        bp = _flat_btn(srow, 'Copy Python', lambda: self._copy(_python_snippet(self._current_url()), bp, 'Copy Python'),
+                       font=(self.ui_font, 8), padx=9, pady=4)
+        bp.pack(side='left')
+        return frame
+
+    # ---- HOST VIEW: One-click direct hosting + Select models + Analytics ----
     def _build_host_view(self, parent):
         frame = tk.Frame(parent, bg=BG_APP)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(2, weight=1)
 
-        # 4 analytics / status cards
         metrics = tk.Frame(frame, bg=BG_APP)
         metrics.grid(row=0, column=0, sticky='ew', pady=(0, 12))
         for i in range(4):
@@ -478,27 +556,22 @@ class QwenPoolApplet:
         self.host_m_reqs = self._metric_card(metrics, 1, 'REQUESTS SERVED', '0')
         self.host_m_lat = self._metric_card(metrics, 2, 'AVG LATENCY', '—')
         self.host_m_model = self._metric_card(metrics, 3, 'SELECTED MODEL', 'demo')
-        self.host_m_mode = tk.StringVar(value='Auto-approve')
-        self.host_m_coord = tk.StringVar(value='Not selected')
 
-        # Host options & Select models card
         opts = _card(frame, pad=(12, 10))
         opts.grid(row=1, column=0, sticky='ew', pady=(0, 12))
         ttk.Checkbutton(opts, text='Auto-approve incoming prompts (zero clicks)',
                         variable=self.auto_approve_var, style='Dark.TCheckbutton',
                         command=self._toggle_auto_approve).pack(side='left')
-        self.select_model_btn = _flat_btn(opts, 'Select models', self.open_model_selector,
-                                          primary=False, font=(self.ui_font, 9, 'bold'), padx=12, pady=4)
-        self.select_model_btn.pack(side='right')
-        ttk.Checkbutton(opts, text='Real llama.cpp',
-                        variable=self.real_llama, style='Dark.TCheckbutton').pack(side='right', padx=(0, 12))
+        _flat_btn(opts, 'Select models', self.open_model_selector,
+                  font=(self.ui_font, 9, 'bold'), padx=12, pady=4).pack(side='right')
+        ttk.Checkbutton(opts, text='Real llama.cpp', variable=self.real_llama,
+                        style='Dark.TCheckbutton').pack(side='right', padx=(0, 12))
 
-        # Activity stream
         log_card = _card(frame, bg=BG_CARD, pad=(0, 0))
         log_card.grid(row=2, column=0, sticky='nsew')
         log_hdr = tk.Frame(log_card, bg=BG_SIDEBAR, padx=12, pady=6)
         log_hdr.pack(fill='x')
-        tk.Label(log_hdr, text='HOST ACTIVITY & REQUEST STREAM', bg=BG_SIDEBAR, fg=TEXT_DIM,
+        tk.Label(log_hdr, text='HOST ACTIVITY & REQUEST STREAM  (DIRECT TCP 18768)', bg=BG_SIDEBAR, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(side='left')
         self.host_log = ScrolledText(log_card, bg=BG_CARD, fg=TEXT, insertbackground=TEXT,
                                      font=(self.mono_font, 9), relief='flat', bd=0,
@@ -508,7 +581,6 @@ class QwenPoolApplet:
         self.host_log.tag_configure('warn', foreground=AMBER)
         self.host_log.tag_configure('error', foreground=RED)
 
-        # Manual review buttons
         rev_bar = tk.Frame(frame, bg=BG_APP)
         rev_bar.grid(row=3, column=0, sticky='ew', pady=(10, 0))
         self.host_approve_btn = _flat_btn(rev_bar, 'Approve once', lambda: self._host_answer(True),
@@ -521,97 +593,29 @@ class QwenPoolApplet:
         self.host_decline_btn.configure(state='disabled')
         return frame
 
-    def _build_user_view(self, parent):
-        frame = tk.Frame(parent, bg=BG_APP)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(2, weight=1)
-
-        # Caller analytics strip (live hosts calling + requests + latency + tokens + errors)
-        cmetrics = tk.Frame(frame, bg=BG_APP)
-        cmetrics.grid(row=0, column=0, sticky='ew', pady=(0, 10))
-        for i in range(5):
-            cmetrics.columnconfigure(i, weight=1)
-        self.caller_m_calling = self._metric_card(cmetrics, 0, 'CALLING HOSTS', '0 / 0')
-        self.caller_m_reqs = self._metric_card(cmetrics, 1, 'REQUESTS', '0')
-        self.caller_m_lat = self._metric_card(cmetrics, 2, 'AVG LATENCY', '—')
-        self.caller_m_tok = self._metric_card(cmetrics, 3, 'EST. TOKENS', '0')
-        self.caller_m_err = self._metric_card(cmetrics, 4, 'ERRORS', '0')
-
-        # Host & Proxy toolbar
-        bar = _card(frame, pad=(12, 8))
-        bar.grid(row=1, column=0, sticky='ew', pady=(0, 10))
-        tk.Label(bar, text='HOST', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left', padx=(0, 8))
-        self.host_combo = ttk.Combobox(bar, state='disabled', style='Dark.TCombobox',
-                                       width=34, font=(self.mono_font, 9))
-        self.host_combo.pack(side='left', fill='x', expand=True, padx=(0, 10))
-        self.host_combo.bind('<<ComboboxSelected>>', lambda _e: self._render_chat())
-        self.all_check = ttk.Checkbutton(bar, text='All hosts', variable=self.all_hosts,
-                                         style='Dark.TCheckbutton', command=self._toggle_all_hosts,
-                                         state='disabled')
-        self.all_check.pack(side='left', padx=(0, 10))
-        self.refresh_hosts_btn = _flat_btn(bar, 'Refresh', self.refresh_hosts,
-                                           font=(self.ui_font, 8), padx=9, pady=4)
-        self.refresh_hosts_btn.pack(side='left', padx=(0, 6))
-        self.clear_chat_btn = _flat_btn(bar, 'New chat', self.clear_chat,
-                                        font=(self.ui_font, 8), padx=9, pady=4)
-        self.clear_chat_btn.pack(side='left', padx=(0, 6))
-        self.api_btn = _flat_btn(bar, 'API keys & Proxy', self.open_api_keys,
-                                 primary=False, font=(self.ui_font, 8, 'bold'), padx=10, pady=4)
-        self.api_btn.pack(side='right')
-
-        # Chat transcript
-        chat_card = _card(frame, bg=BG_CARD, pad=(0, 0))
-        chat_card.grid(row=2, column=0, sticky='nsew')
-        self.chat_log = ScrolledText(chat_card, bg=BG_CARD, fg=TEXT, insertbackground=TEXT,
-                                     font=(self.ui_font, 10), relief='flat', bd=0,
-                                     padx=14, pady=12, wrap='word', state='disabled')
-        self.chat_log.pack(fill='both', expand=True)
-        self.chat_log.tag_configure('user', foreground=TEXT, font=(self.ui_font, 10, 'bold'))
-        self.chat_log.tag_configure('assistant', foreground=GREEN, font=(self.mono_font, 9, 'bold'))
-        self.chat_log.tag_configure('title', foreground=TEXT_MUTED, font=(self.mono_font, 9, 'bold'))
-        self.chat_log.tag_configure('error', foreground=RED, font=(self.mono_font, 9, 'bold'))
-
-        # Composer
-        comp = _card(frame, bg=BG_INPUT, pad=(10, 8))
-        comp.grid(row=3, column=0, sticky='ew', pady=(10, 0))
-        self.chat_input = tk.Entry(comp, bg=BG_INPUT, fg=TEXT, insertbackground=TEXT,
-                                   relief='flat', bd=0, font=(self.ui_font, 10),
-                                   disabledbackground=BG_SIDEBAR, disabledforeground=TEXT_DIM)
-        self.chat_input.pack(side='left', fill='x', expand=True, ipady=4, padx=(0, 10))
-        self.chat_input.bind('<Return>', lambda _e: self.send_chat())
-        self.send_btn = _flat_btn(comp, 'Send', self.send_chat,
-                                  primary=True, font=(self.ui_font, 9, 'bold'), padx=14, pady=5)
-        self.send_btn.pack(side='right')
-        return frame
-
+    # ---- COORDINATOR VIEW: Tailnet owner administration ONLY ----
     def _build_coord_view(self, parent):
         frame = tk.Frame(parent, bg=BG_APP)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(2, weight=1)
 
-        # Swarm status bar
         swarm_card = _card(frame, bg=BG_CARD, pad=(12, 9))
         swarm_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
-        self.swarm_var = tk.StringVar(value='Swarm hosts: 0 / 64 online  —  Coordinator stopped')
+        self.swarm_var = tk.StringVar(value='Coordinator stopped — admin only (not required for API calls)')
         tk.Label(swarm_card, textvariable=self.swarm_var, bg=BG_CARD, fg=TEXT,
                  font=(self.mono_font, 9, 'bold'), anchor='w').pack(side='left', fill='x', expand=True)
 
-        # Policy toggle
         pol_card = _card(frame, bg=BG_CARD, pad=(12, 8))
         pol_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
-        ttk.Checkbutton(
-            pol_card, text='Allow same-tailnet devices automatically (recommended)',
-            variable=self.allow_tailnet_var, style='Dark.TCheckbutton',
-            command=self._toggle_coord_tailnet,
-        ).pack(side='left')
+        ttk.Checkbutton(pol_card, text='Allow same-tailnet devices automatically (recommended)',
+                        variable=self.allow_tailnet_var, style='Dark.TCheckbutton',
+                        command=self._toggle_coord_tailnet).pack(side='left')
         for rkey, rlabel in (('host', 'Host'), ('user', 'Caller')):
             ttk.Radiobutton(pol_card, text=rlabel, variable=self.coord_role_filter, value=rkey,
                             style='Dark.TRadiobutton', command=self._update_coord_buttons).pack(side='right', padx=(8, 0))
         tk.Label(pol_card, text='MANAGE:', bg=BG_CARD, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(side='right', padx=(12, 0))
 
-        # Peers table
         tbl_card = _card(frame, bg=BG_CARD, pad=(0, 0))
         tbl_card.grid(row=2, column=0, sticky='nsew')
         self.coord_tree = ttk.Treeview(tbl_card, columns=('ip', 'net', 'host', 'caller'),
@@ -623,7 +627,6 @@ class QwenPoolApplet:
         self.coord_tree.pack(fill='both', expand=True)
         self.coord_tree.bind('<<TreeviewSelect>>', lambda _e: self._update_coord_buttons())
 
-        # Coord actions
         cbtns = tk.Frame(frame, bg=BG_APP)
         cbtns.grid(row=3, column=0, sticky='ew', pady=(10, 10))
         self.coord_btns = {}
@@ -635,7 +638,6 @@ class QwenPoolApplet:
             b.pack(side='right' if act == 'Refresh' else 'left', padx=(0, 6))
             self.coord_btns[act] = b
 
-        # Activity log
         log_card = _card(frame, bg=BG_CARD, pad=(0, 0))
         log_card.grid(row=4, column=0, sticky='ew')
         self.coord_log = ScrolledText(log_card, bg=BG_CARD, fg=TEXT_MUTED, height=5,
@@ -644,56 +646,69 @@ class QwenPoolApplet:
         self.coord_log.pack(fill='x')
         return frame
 
-    def _metric_card(self, parent, col, label, value):
-        card = _card(parent, pad=(12, 9))
-        card.grid(row=0, column=col, sticky='ew', padx=(0 if col == 0 else 8, 0))
-        tk.Label(card, text=label, bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 7, 'bold')).pack(anchor='w')
-        var = tk.StringVar(value=value)
-        tk.Label(card, textvariable=var, bg=BG_CARD, fg=TEXT,
-                 font=(self.ui_font, 11, 'bold')).pack(anchor='w', pady=(2, 0))
-        return var
+    # ---- Helpers ----
+    def _current_url(self):
+        if self.bridge and not self.bridge.closed:
+            return self.bridge.url
+        return f'http://{self.caller_proxy_bind.get()}:{self.caller_proxy_port.get()}/v1'
 
-    # ---- Role & Peer management ----
+    def _copy(self, value, btn=None, orig='Copy'):
+        self.win.clipboard_clear()
+        self.win.clipboard_append(value)
+        if btn is not None:
+            btn.configure(text='Copied')
+            self.win.after(1100, lambda: btn.winfo_exists() and btn.configure(text=orig))
+
+    # ---- Seamless tab switching (NEVER stops any running role!) ----
     def switch_role(self, role):
-        if self.supervisor.is_running() or (role != 'coordinator' and self.coord_broker is not None):
-            if not messagebox.askokcancel('Switch role', 'Stop the active session and switch role?', parent=self.win):
-                return
-            self.stop_active()
-        self.role.set(role)
+        self.active_role = role
         self._apply_role_view()
-        self.scan_peers()
 
     def _apply_role_view(self):
-        role = self.role.get()
-        for key, btn in self.role_btns.items():
-            if key == role:
-                btn.configure(bg=BG_INPUT, fg=TEXT)
-            else:
-                btn.configure(bg=BG_APP, fg=TEXT_MUTED)
-        for f in (self.host_frame, self.user_frame, self.coord_frame):
+        role = self.active_role
+        for key, (row, col, t, s) in self.role_btns.items():
+            bg = BG_INPUT if key == role else BG_SIDEBAR
+            fg = TEXT if key == role else TEXT_MUTED
+            for w in (row, col, t, s):
+                w.configure(bg=bg)
+            t.configure(fg=fg)
+            self.role_dots[key].configure(bg=bg)
+        for f in (self.user_frame, self.host_frame, self.coord_frame):
             f.grid_forget()
-        if role == 'host':
-            self.host_frame.grid(row=0, column=0, sticky='nsew')
-            self.hdr_title.configure(text='Host')
-            self.hdr_sub.configure(text='One-click model hosting — zero approvals required inside your tailnet')
-            self.primary_btn.configure(text='Start hosting')
-            self._append_host('One-click hosting ready', 'Select a coordinator and click Start hosting. Auto-reconnect keeps your host online.', clear=True)
-        elif role == 'user':
+        if role == 'user':
             self.user_frame.grid(row=0, column=0, sticky='nsew')
-            self.hdr_title.configure(text='Caller')
-            self.hdr_sub.configure(text='Multi-host chat, qwenpool/auto load-balancing & unlimited swarm API keys')
-            self.primary_btn.configure(text='Connect')
-            self._sync_caller_controls()
-            self._set_chat_text('Ready to connect', 'Select your coordinator on the left and click Connect.\nNo approvals needed inside your tailnet.', clear=True)
+            self.hdr_title.configure(text='Caller API')
+            self.hdr_sub.configure(text='API key generator, swarm proxy & analytics — no coordinator required')
+            self.primary_btn.configure(text='Start proxy')
+        elif role == 'host':
+            self.host_frame.grid(row=0, column=0, sticky='nsew')
+            self.hdr_title.configure(text='Host Model')
+            self.hdr_sub.configure(text='One-click direct tailnet hosting — zero approvals required')
+            self.primary_btn.configure(text='Start hosting')
         else:
             self.coord_frame.grid(row=0, column=0, sticky='nsew')
-            self.hdr_title.configure(text='Coordinator')
-            self.hdr_sub.configure(text='Comprehensive swarm relay (up to 64 remote hosts, tailnet auto-allow ON)')
+            self.hdr_title.configure(text='Coordinator (Admin)')
+            is_owner = bool(self.own and self.own.get('is_owner') is True)
+            self.hdr_sub.configure(
+                text='Tailnet owner administration panel (optional — API calls work directly without it)'
+                if (not self.own or is_owner)
+                else 'Restricted: only the Tailscale network owner can run the Coordinator'
+            )
             self.primary_btn.configure(text='Start coordinator')
             self._update_coord_buttons()
         self._update_header_buttons()
 
+    def _update_header_buttons(self):
+        role = self.active_role
+        sup = self.supervisors[role]
+        running = sup.is_running()
+        is_owner = bool(self.own and self.own.get('is_owner') is True)
+        can_start = bool(self.own) and not running and (role != 'coordinator' or is_owner)
+        self.primary_btn.configure(state='normal' if can_start else 'disabled')
+        self.restart_btn.configure(state='normal' if running else 'disabled')
+        self.stop_btn.configure(state='normal' if running else 'disabled')
+
+    # ---- Tailscale Discovery & Built-in Sign-in ----
     def sign_in_tailscale(self):
         if self._ts_logging_in:
             return
@@ -709,13 +724,11 @@ class QwenPoolApplet:
         def work():
             flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             try:
-                proc = subprocess.run(
-                    [ts, 'up'],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, timeout=180, creationflags=flags,
-                )
+                proc = subprocess.run([ts, 'up'], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, timeout=180, creationflags=flags)
                 if proc.returncode == 0:
-                    self.events.put(('ts_login_done', (True, 'Signed in to Tailscale. Scanning peers...')))
+                    self.events.put(('ts_login_done', (True, 'Signed in to Tailscale.')))
                 else:
                     msg = (proc.stderr or proc.stdout or 'Tailscale login did not complete.').strip().splitlines()[0]
                     self.events.put(('ts_login_done', (False, msg[:120])))
@@ -728,20 +741,20 @@ class QwenPoolApplet:
         if self.scanning:
             return
         self.scanning = True
-        self.status_var.set('Scanning Tailscale peers...')
+
         def work():
             try:
                 own, peers = identity.snapshot()
                 self.scans.put((own, peers, None))
             except Exception as exc:
                 self.scans.put((None, [], str(exc)))
+
         threading.Thread(target=work, daemon=True).start()
 
     def _on_scan_done(self, own, peers, error):
         self.scanning = False
         self.own = own
-        self.devices.clear()
-        self.peer_tree.delete(*self.peer_tree.get_children())
+        self.peers = peers
         if not own:
             self.dev_name.configure(text='Tailscale offline')
             self.dev_meta.configure(text='Sign in below to join tailnet')
@@ -749,118 +762,104 @@ class QwenPoolApplet:
             if not self._ts_logging_in:
                 self.ts_login_btn.configure(text='Sign in to Tailscale', state='normal')
             self._ts_next_poll = time.monotonic() + 5.0
-            self.status_var.set('Sign in to Tailscale to authenticate automatically as Host, Caller, or Coordinator.')
+            self.status_var.set('Sign in to Tailscale to authenticate automatically.')
+            self._update_header_buttons()
             return
         self.ts_login_btn.pack_forget()
         self._ts_logging_in = False
         self._ts_next_poll = 0.0
         owner_tag = 'OWNER' if own.get('is_owner') is True else 'MEMBER'
-        self.dev_name.configure(text=f"{own['name']}")
+        self.dev_name.configure(text=own['name'])
         self.dev_meta.configure(text=f"{own['ip']}  •  {owner_tag}")
-        if self.role.get() == 'coordinator' and own.get('is_owner') is not True:
-            self.status_var.set('Only the Tailscale network owner can run the Coordinator.')
-        try:
-            self.store = identity.Store()
-            role = 'user' if self.role.get() == 'coordinator' else self.role.get()
-            for p in peers:
-                denied = self.store.denied(own, p, role)
-                tag = 'denied' if denied else 'online'
-                dot = '⊘' if denied else '●'
-                iid = self.peer_tree.insert('', 'end', text=f"{dot}  {p['name']}", tags=(tag,))
-                self.devices[iid] = (p, True, denied)
-            eligible = [iid for iid, (_, online, denied) in self.devices.items() if online and not denied]
-            if len(eligible) == 1:
-                self.peer_tree.selection_set(eligible[0])
-            elif eligible:
-                self.peer_tree.selection_set(eligible[0])
-            self.status_var.set(f"{len(peers)} tailnet peer(s) online. Ready to start." if peers else 'No other tailnet peers online yet.')
-        except Exception as exc:
-            self.status_var.set('Folder permission error: ' + str(exc))
-        self._on_peer_selected()
-
-    def _on_peer_selected(self):
-        sel = next(iter(self.peer_tree.selection()), None)
-        entry = self.devices.get(sel)
-        if entry:
-            peer, online, denied = entry
-            self.peer_sel_label.configure(text=f"{peer['ip']}  •  {peer['id'][:12]}")
-            if self.role.get() == 'host':
-                self.host_m_coord.set(peer['name'])
-        else:
-            self.peer_sel_label.configure(text='No device selected')
-            if self.role.get() == 'host':
-                self.host_m_coord.set('Not selected')
+        binds = ['127.0.0.1']
+        if own.get('ip') and own['ip'] not in binds:
+            binds.append(own['ip'])
+        self.bind_combo.configure(values=binds)
+        self._apply_role_view()
         self._update_header_buttons()
 
-    def _selected_peer(self):
-        sel = next(iter(self.peer_tree.selection()), None)
-        return self.devices.get(sel)
+    # ---- Independent Session Runners ----
+    def _run_caller_session(self, session_stop, mark_online):
+        def complete(model_id, messages):
+            with self.caller_routes_lock:
+                target = self.caller_routes.get(model_id)
+            if not target:
+                raise RuntimeError('Host offline.')
+            real_model, ip, port, _busy = target
+            return direct_swarm.complete_direct(self.own['ip'], ip, real_model, messages, session_stop, port=port)
 
-    # ---- Stability & Session controls ----
-    def _toggle_auto_reconnect(self):
-        enabled = self.auto_reconnect.get()
-        self.supervisor.set_auto_reconnect(enabled)
-        self.tray.set_auto_reconnect(enabled)
-        self.status_var.set('Auto-reconnect ON' if enabled else 'Auto-reconnect OFF')
+        port = int(self.caller_proxy_port.get().strip() or '18767')
+        bind = self.caller_proxy_bind.get().strip() or '127.0.0.1'
+        bridge = caller_api.Bridge({}, complete, session_stop, port=port, bind_host=bind)
+        bridge.start_proxy(bind_host=bind, port=port)
+        self.bridge = bridge
+        self.events.put(('caller_ready', bridge.url))
+        mark_online()
+        try:
+            self._discover_into_bridge(bridge)
+            while not session_stop.wait(5.0):
+                self._discover_into_bridge(bridge)
+        finally:
+            bridge.close()
+            if self.bridge is bridge:
+                self.bridge = None
 
-    def _toggle_auto_approve(self):
-        if self.auto_approve_var.get():
-            self.auto_approve_event.set()
-            self.host_m_mode.set('Auto-approve')
-            self.status_var.set('Host auto-approve ON.')
+    def _discover_into_bridge(self, bridge):
+        try:
+            own, peers = identity.snapshot()
+        except Exception:
+            return
+        found = direct_swarm.discover_direct(own, peers, include_self=True)
+        with self.caller_routes_lock:
+            self.caller_routes = found
+            self.caller_host_count = len(found)
+        routes = {mid: (meta[0], '0' * 32) for mid, meta in found.items()}
+        info = {mid: {'name': 'swarm-host', 'busy': meta[3]} for mid, meta in found.items()}
+        bridge.update_catalog(routes, info)
+
+    def refresh_direct_swarm(self):
+        if self.bridge and not self.bridge.closed:
+            threading.Thread(target=self._discover_into_bridge, args=(self.bridge,), daemon=True).start()
+            self.status_var.set('Refreshing swarm hosts...')
         else:
-            self.auto_approve_event.clear()
-            self.host_m_mode.set('Manual review')
-            self.status_var.set('Host auto-approve OFF.')
+            self.scan_peers()
 
-    def _toggle_coord_tailnet(self):
-        if self.coord_directory is not None:
-            self.coord_directory.allow_tailnet = self.allow_tailnet_var.get()
-            self._append_coord('Same-tailnet auto-allow: ' + ('ON' if self.coord_directory.allow_tailnet else 'OFF'))
-            self._coord_action('Refresh')
-
-    def _run_session(self, session_stop, mark_online, role, own, peer, real):
-        if role == 'coordinator':
-            self.coord_directory = hub_ui.Directory(allow_tailnet=self.allow_tailnet_var.get())
-            def authorize(ip, r):
-                return self.coord_directory.authorize(ip, r) if not session_stop.is_set() else None
-            def notify(msg):
-                self.events.put(('coord_log', msg))
-            with hub.serve(self.coord_directory.own, authorize, notify,
-                           on_start=lambda b: setattr(self, 'coord_broker', b),
-                           describe=self.coord_directory.display_name) as port:
+    def _run_host_session(self, session_stop, mark_online):
+        real = self.real_llama.get()
+        if real:
+            self.events.put(('host_status', 'Enter dedicated model settings in the console.'))
+        with quickhost.start_host(real=real, shared=True, ui_consent=True) as session:
+            worker, _, port, token, _, _ = session
+            if port != device_link.PORT or session_stop.is_set():
+                return
+            def valid():
+                return not session_stop.is_set()
+            with direct_swarm.serve_direct_host(self.own, token, valid, session_stop) as (dport, model):
                 mark_online()
-                self.events.put(('coord_ready', f"{own['name']}  •  {own['ip']}:{port}"))
-                session_stop.wait()
-            self.coord_broker = None
-            return
+                self.events.put(('host_status', f'Serving {model} directly on {self.own["ip"]}:{dport} (no coordinator needed)'))
+                device_link.host_loop(worker, valid, lambda k, v: self.events.put(('host_' + k, v)),
+                                      session_stop, self.host_answers, auto_approve=self.auto_approve_event)
 
-        local_events = queue.Queue()
-        self.answers = queue.Queue()
-        worker = threading.Thread(
-            target=device_link.start, daemon=True,
-            args=(role, own, peer, real, False, local_events, session_stop, self.answers, True,
-                  self.auto_approve_event if role == 'host' else None),
-        )
-        worker.start()
-        while worker.is_alive() or not local_events.empty():
-            try:
-                kind, data = local_events.get(timeout=0.15)
-            except queue.Empty:
-                continue
-            if kind in ('bridge', 'ready'):
-                mark_online()
-            elif kind == 'status' and isinstance(data, str) and data.startswith('Hosting '):
-                mark_online()
-            self.events.put((kind, data))
-        worker.join(timeout=3)
+    def _run_coord_session(self, session_stop, mark_online):
+        identity.require_owner(self.own)
+        self.coord_directory = hub_ui.Directory(allow_tailnet=self.allow_tailnet_var.get())
+        def authorize(ip, r):
+            return self.coord_directory.authorize(ip, r) if not session_stop.is_set() else None
+        def notify(msg):
+            self.events.put(('coord_log', msg))
+        with hub.serve(self.coord_directory.own, authorize, notify,
+                       on_start=lambda b: setattr(self, 'coord_broker', b),
+                       describe=self.coord_directory.display_name) as port:
+            mark_online()
+            self.events.put(('coord_ready', f"{self.own['name']}  •  {self.own['ip']}:{port}"))
+            session_stop.wait()
+        self.coord_broker = None
 
+    # ---- Per-role actions (never stop sibling roles!) ----
     def start_active(self):
-        if self.supervisor.is_running():
-            return
-        role = self.role.get()
+        role = self.active_role
         if not self.own:
-            self.status_var.set('Tailscale is not online yet.')
+            self.status_var.set('Sign in to Tailscale first.')
             return
         if role == 'coordinator':
             try:
@@ -869,55 +868,105 @@ class QwenPoolApplet:
                 self.status_var.set(str(exc))
                 messagebox.showerror('Coordinator restricted', str(exc), parent=self.win)
                 return
-            self.supervisor.start('coordinator', self.own, None, False)
-            return
-        entry = self._selected_peer()
-        if not entry:
-            self.status_var.set('Select a coordinator in the sidebar first.')
-            return
-        peer, online, denied = entry
-        if not online or denied:
-            self.status_var.set('Selected coordinator is offline or denied.')
-            return
-        self.active_peer = peer
-        self.transcripts.clear()
-        self.all_transcript.clear()
-        self.host_busy.clear()
-        self.connected = False
-        self.supervisor.start(role, self.own, peer, role == 'host' and self.real_llama.get())
+        if role == 'user':
+            try:
+                port = int(self.caller_proxy_port.get().strip())
+                if not (0 <= port <= 65535):
+                    raise ValueError()
+            except ValueError:
+                messagebox.showerror('Invalid port', 'Enter a port between 0 and 65535.', parent=self.win)
+                return
+        self.supervisors[role].start()
+        self._update_header_buttons()
 
     def stop_active(self):
-        self.connected = False
-        self.supervisor.stop()
-        if self.bridge:
+        role = self.active_role
+        self.supervisors[role].stop()
+        if role == 'user' and self.bridge:
             self.bridge.close()
             self.bridge = None
-        if self.key_window and self.key_window.winfo_exists():
-            self.key_window.destroy()
-        self._sync_caller_controls()
+            with self.caller_routes_lock:
+                self.caller_routes.clear()
+                self.caller_host_count = 0
+        self._refresh_keys_table()
         self._update_header_buttons()
-        self.status_var.set('Session stopped.')
 
     def restart_active(self):
-        self.stop_active()
+        role = self.active_role
+        self.supervisors[role].stop()
         self.start_active()
 
-    def _update_header_buttons(self):
-        running = self.supervisor.is_running()
-        role = self.role.get()
-        is_owner = bool(self.own and self.own.get('is_owner') is True)
-        can_start = bool(self.own) and not running and (
-            (role == 'coordinator' and is_owner) or (role != 'coordinator' and bool(self._selected_peer()))
-        )
-        self.primary_btn.configure(state='normal' if can_start else 'disabled')
-        self.restart_btn.configure(state='normal' if running else 'disabled')
-        self.stop_btn.configure(state='normal' if running else 'disabled')
-        for btn in self.role_btns.values():
-            btn.configure(state='normal')
-        if role == 'coordinator' and self.own and not is_owner:
-            self.hdr_sub.configure(text='Restricted: only the Tailscale network owner can run the Coordinator')
+    # ---- Caller API Key Actions ----
+    def generate_api_key(self):
+        if not self.bridge or self.bridge.closed:
+            if not self.own:
+                messagebox.showwarning('Tailscale offline', 'Sign in to Tailscale first.', parent=self.win)
+                return
+            self.start_active()
+            # Wait briefly for proxy startup
+            deadline = time.monotonic() + 3.0
+            while (not self.bridge or self.bridge.closed) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        if not self.bridge or self.bridge.closed:
+            messagebox.showerror('Proxy unavailable', 'Could not start the swarm proxy. Check port availability.', parent=self.win)
+            return
+        label, key = self.bridge.issue(name=self.caller_key_label.get().strip())
+        self.caller_key_label.set('')
+        self._refresh_keys_table()
+        pop = tk.Toplevel(self.win)
+        pop.title('API key created')
+        pop.configure(bg=BG_APP)
+        pad = tk.Frame(pop, bg=BG_APP, padx=18, pady=14)
+        pad.pack(fill='both', expand=True)
+        tk.Label(pad, text='Copy this API key now (shown once)', bg=BG_APP, fg=TEXT,
+                 font=(self.ui_font, 11, 'bold')).pack(anchor='w')
+        tk.Label(pad, text=f'Key ID: {label}   •   Access: Unlimited full swarm ({caller_api.AUTO_MODEL})',
+                 bg=BG_APP, fg=TEXT_MUTED, font=(self.mono_font, 8)).pack(anchor='w', pady=(3, 8))
+        kb = ttk.Entry(pad, style='Dark.TEntry', width=68, font=(self.mono_font, 9))
+        kb.insert(0, key)
+        kb.configure(state='readonly')
+        kb.pack(fill='x', pady=(0, 10))
+        pr = tk.Frame(pad, bg=BG_APP)
+        pr.pack(fill='x')
+        ck = _flat_btn(pr, 'Copy key', lambda: self._copy(key, ck, 'Copy key'),
+                       primary=True, font=(self.ui_font, 9, 'bold'))
+        ck.pack(side='left')
+        cc = _flat_btn(pr, 'Copy cURL', lambda: self._copy(_curl_snippet(self._current_url(), key), cc, 'Copy cURL'),
+                       font=(self.ui_font, 9))
+        cc.pack(side='left', padx=6)
+        _flat_btn(pr, 'Done', pop.destroy, font=(self.ui_font, 9)).pack(side='right')
+        pop.grab_set()
 
-    # ---- Host model selector ----
+    def revoke_selected_key(self):
+        sel = self.keys_tree.selection()
+        if sel and self.bridge:
+            self.bridge.revoke(sel[0])
+            self._refresh_keys_table()
+
+    def revoke_all_keys(self):
+        if self.bridge and self.bridge.key_count():
+            self.bridge.revoke_all()
+            self._refresh_keys_table()
+
+    def _refresh_keys_table(self):
+        sel = self.keys_tree.selection()
+        self.keys_tree.delete(*self.keys_tree.get_children())
+        if self.bridge and not self.bridge.closed:
+            for item in self.bridge.list_keys():
+                self.keys_tree.insert('', 'end', iid=item['id'], text=item['name'],
+                                      values=(item['id'], 'Full swarm', item['requests'], item['last_used'] or item['created']))
+            if sel and self.keys_tree.exists(sel[0]):
+                self.keys_tree.selection_set(sel[0])
+
+    # ---- Host helpers ----
+    def _toggle_auto_approve(self):
+        if self.auto_approve_var.get():
+            self.auto_approve_event.set()
+            self.status_var.set('Host auto-approve ON.')
+        else:
+            self.auto_approve_event.clear()
+            self.status_var.set('Host auto-approve OFF (manual review).')
+
     def open_model_selector(self):
         win = tk.Toplevel(self.win)
         win.title('QwenPool — Select Model to Host')
@@ -927,26 +976,20 @@ class QwenPoolApplet:
         wrap.pack(fill='both', expand=True)
         tk.Label(wrap, text='Select model to host', bg=BG_APP, fg=TEXT,
                  font=(self.ui_font, 13, 'bold')).pack(anchor='w')
-        tk.Label(wrap, text='Choose a model backend for this host. Click Start hosting to share it on your tailnet.',
-                 bg=BG_APP, fg=TEXT_MUTED, font=(self.ui_font, 9), wraplength=int(470 * self.scale),
-                 justify='left').pack(anchor='w', pady=(2, 10))
-
         choice = tk.StringVar(value='real' if self.real_llama.get() else 'demo')
         card = _card(wrap, pad=(12, 10))
-        card.pack(fill='x', pady=(0, 10))
+        card.pack(fill='x', pady=(10, 10))
         ttk.Radiobutton(card, text='Synthetic demo (qwenpool/demo) — instant, no GPU needed',
                         variable=choice, value='demo', style='Dark.TRadiobutton').pack(anchor='w', pady=(0, 6))
         ttk.Radiobutton(card, text='Dedicated local llama.cpp server (qwenpool/local-model)',
                         variable=choice, value='real', style='Dark.TRadiobutton').pack(anchor='w')
-
-        # Auto-detect local GGUF shards under Documents/Codex/LocalQwen
         default_dir = os.path.join(os.path.expanduser('~'), 'Documents', 'Codex', 'LocalQwen', 'models')
         detected = []
         if os.path.isdir(default_dir):
-            for dirpath, _dirs, files in os.walk(default_dir):
-                for fn in sorted(files):
+            for dp, _ds, fs in os.walk(default_dir):
+                for fn in sorted(fs):
                     if fn.lower().endswith('.gguf') and '00002-of-' not in fn.lower():
-                        detected.append(os.path.join(dirpath, fn))
+                        detected.append(os.path.join(dp, fn))
         gguf_var = tk.StringVar(value=self.selected_model_path or (detected[0] if detected else ''))
         if detected:
             tk.Label(card, text=f'Detected {len(detected)} local GGUF model(s)', bg=BG_CARD, fg=GREEN,
@@ -954,49 +997,33 @@ class QwenPoolApplet:
             ttk.Combobox(card, textvariable=gguf_var, values=detected, state='readonly',
                          style='Dark.TCombobox', font=(self.mono_font, 8)).pack(fill='x')
         else:
-            tk.Label(card, text='Local GGUF path (optional reference)', bg=BG_CARD, fg=TEXT_DIM,
-                     font=(self.mono_font, 8)).pack(anchor='w', pady=(8, 2))
-            ttk.Entry(card, textvariable=gguf_var, style='Dark.TEntry',
-                      font=(self.mono_font, 8)).pack(fill='x')
-
+            ttk.Entry(card, textvariable=gguf_var, style='Dark.TEntry', font=(self.mono_font, 8)).pack(fill='x', pady=(8, 0))
         def browse():
-            path = filedialog.askopenfilename(parent=win, title='Select GGUF model file',
+            path = filedialog.askopenfilename(parent=win, title='Select GGUF model',
                                               filetypes=[('GGUF models', '*.gguf'), ('All files', '*.*')])
             if path:
                 gguf_var.set(path)
                 choice.set('real')
-
         brow = tk.Frame(card, bg=BG_CARD)
         brow.pack(fill='x', pady=(8, 0))
         _flat_btn(brow, 'Browse .gguf...', browse, font=(self.ui_font, 8), padx=10, pady=3).pack(side='left')
-
         def apply_choice():
             is_real = choice.get() == 'real'
             self.real_llama.set(is_real)
             self.selected_model_path = gguf_var.get().strip()
-            if is_real:
-                name = os.path.basename(self.selected_model_path) if self.selected_model_path else 'local-model'
-                self.selected_model_label = name[:24]
-                self.host_m_model.set(name[:20])
-            else:
-                self.selected_model_label = 'demo'
-                self.host_m_model.set('demo')
-            self.status_var.set(f'Selected model: {self.selected_model_label}')
-            self._append_host('Model selected', self.selected_model_path or ('qwenpool/local-model' if is_real else 'qwenpool/demo'))
+            name = os.path.basename(self.selected_model_path) if (is_real and self.selected_model_path) else ('local-model' if is_real else 'demo')
+            self.selected_model_label = name[:20]
+            self.host_m_model.set(self.selected_model_label)
+            self._append_host('Model selected', self.selected_model_path or name)
             win.destroy()
-
         btns = tk.Frame(wrap, bg=BG_APP)
-        btns.pack(fill='x', pady=(8, 0))
-        _flat_btn(btns, 'Use selected model', apply_choice, primary=True,
-                  font=(self.ui_font, 9, 'bold'), padx=12, pady=5).pack(side='left')
-        _flat_btn(btns, 'Cancel', win.destroy, font=(self.ui_font, 9), padx=12, pady=5).pack(side='right')
+        btns.pack(fill='x')
+        _flat_btn(btns, 'Use selected model', apply_choice, primary=True, font=(self.ui_font, 9, 'bold')).pack(side='left')
+        _flat_btn(btns, 'Cancel', win.destroy, font=(self.ui_font, 9)).pack(side='right')
         win.grab_set()
 
-    # ---- Host helpers ----
-    def _append_host(self, title, text='', tag='title', clear=False):
+    def _append_host(self, title, text='', tag='title'):
         self.host_log.configure(state='normal')
-        if clear:
-            self.host_log.delete('1.0', 'end')
         self.host_log.insert('end', title + '\n', tag)
         if text:
             self.host_log.insert('end', text + '\n')
@@ -1007,136 +1034,16 @@ class QwenPoolApplet:
     def _host_answer(self, allow):
         self.host_approve_btn.configure(state='disabled')
         self.host_decline_btn.configure(state='disabled')
-        self.answers.put(allow)
+        self.host_answers.put(allow)
         self._append_host('Approved once' if allow else 'Declined', tag='title' if allow else 'warn')
 
-    # ---- Caller helpers ----
-    def current_host_id(self):
-        idx = self.host_combo.current()
-        return self.route_ids[idx] if 0 <= idx < len(self.route_ids) else None
-
-    def _sync_caller_controls(self, keep_id=None):
-        if not self.bridge or self.bridge.closed:
-            self.route_ids = []
-            self.host_combo.configure(values=[], state='disabled')
-            self.all_check.configure(state='disabled')
-            self.all_hosts.set(False)
-            self.api_btn.configure(text='API keys & Proxy', state='disabled', bg=BTN_GHOST, fg=TEXT_DIM)
-            self.refresh_hosts_btn.configure(state='disabled')
-            self.clear_chat_btn.configure(state='disabled')
-            self.chat_input.configure(state='disabled')
-            self.send_btn.configure(state='disabled', text='Send')
-            return
-        routes, _ = self.bridge.routes_snapshot()
-        prev = keep_id or self.current_host_id()
-        self.route_ids = list(routes)
-        self.host_combo.configure(values=[self.bridge.display_label(m, self.host_busy.get(m)) for m in self.route_ids])
-        if self.route_ids:
-            self.host_combo.current(self.route_ids.index(prev) if prev in self.route_ids else 0)
-            self.host_combo.configure(state='disabled' if self.all_hosts.get() else 'readonly')
-        multi = len(self.route_ids) > 1
-        self.all_check.configure(state='normal' if multi else 'disabled')
-        if not multi:
-            self.all_hosts.set(False)
-        count = self.bridge.key_count()
-        dot = '● ' if self.bridge.is_running() else ''
-        label = f'{dot}API keys ({count})' if count else f'{dot}API keys & Proxy'
-        self.api_btn.configure(text=label, state='normal',
-                               bg=BTN_PRIMARY if self.bridge.is_running() else BTN_GHOST,
-                               fg=BTN_PRIMARY_FG if self.bridge.is_running() else TEXT)
-        self.refresh_hosts_btn.configure(state='normal')
-        self.clear_chat_btn.configure(state='normal')
-        self.chat_input.configure(state='normal' if self.route_ids else 'disabled')
-        self.send_btn.configure(state='normal' if self.route_ids else 'disabled',
-                                text='Send to all' if self.all_hosts.get() else 'Send')
-
-    def _set_chat_text(self, title, text='', tag='title', clear=False):
-        self.chat_log.configure(state='normal')
-        if clear:
-            self.chat_log.delete('1.0', 'end')
-        self.chat_log.insert('end', title + '\n', tag)
-        if text:
-            self.chat_log.insert('end', text + '\n')
-        self.chat_log.insert('end', '\n')
-        self.chat_log.see('end')
-        self.chat_log.configure(state='disabled')
-
-    def _append_chat(self, host_id, title, text='', tag='title', to_all=False):
-        entry = (title, text, tag)
-        if to_all:
-            self.all_transcript.append(entry)
-            if self.all_hosts.get():
-                self._set_chat_text(title, text, tag=tag)
-            return
-        self.transcripts.setdefault(host_id, []).append(entry)
-        if not self.all_hosts.get() and self.current_host_id() == host_id:
-            self._set_chat_text(title, text, tag=tag)
-
-    def _render_chat(self):
-        if not self.bridge or self.bridge.closed:
-            return
-        if self.all_hosts.get():
-            entries = self.all_transcript
-            header = ('All hosts broadcast', f'Prompts go to all {len(self.route_ids)} hosts in parallel.')
-        else:
-            hid = self.current_host_id()
-            if not hid:
-                self._set_chat_text('No host online', 'Start a host and click Refresh.', clear=True)
-                return
-            _, info = self.bridge.routes_snapshot()
-            entries = self.transcripts.get(hid, [])
-            header = (info.get(hid, {}).get('name', hid), f'Model ID: {hid}  •  Separate conversation history')
-        self.chat_log.configure(state='normal')
-        self.chat_log.delete('1.0', 'end')
-        self.chat_log.configure(state='disabled')
-        if not entries:
-            self._set_chat_text(header[0], header[1], clear=True)
-            return
-        for title, text, tag in entries:
-            self._set_chat_text(title, text, tag=tag)
-
-    def _toggle_all_hosts(self):
-        self._sync_caller_controls()
-        self._render_chat()
-
-    def clear_chat(self):
-        if not self.bridge:
-            return
-        if self.all_hosts.get():
-            self.all_transcript.clear()
-            for hid in list(self.route_ids):
-                self.answers.put(('send', hid, '/new'))
-            self._render_chat()
-        elif self.current_host_id():
-            self.answers.put(('send', self.current_host_id(), '/new'))
-
-    def refresh_hosts(self):
-        if self.bridge:
-            self.status_var.set('Refreshing hosts (API keys remain valid)...')
-            self.answers.put(('refresh', None))
-
-    def send_chat(self):
-        prompt = self.chat_input.get().strip()
-        if not prompt or not self.bridge:
-            return
-        self.chat_input.delete(0, 'end')
-        if self.all_hosts.get():
-            if prompt == '/new':
-                self.clear_chat()
-                return
-            self._append_chat(None, 'You  →  All hosts', prompt, tag='user', to_all=True)
-            self.answers.put(('broadcast', list(self.route_ids), prompt))
-            return
-        hid = self.current_host_id()
-        if not hid:
-            return
-        if prompt == '/new':
-            self.answers.put(('send', hid, '/new'))
-            return
-        self._append_chat(hid, 'You', prompt, tag='user')
-        self.answers.put(('send', hid, prompt))
-
     # ---- Coordinator helpers ----
+    def _toggle_coord_tailnet(self):
+        if self.coord_directory is not None:
+            self.coord_directory.allow_tailnet = self.allow_tailnet_var.get()
+            self._append_coord('Same-tailnet auto-allow: ' + ('ON' if self.coord_directory.allow_tailnet else 'OFF'))
+            self._coord_action('Refresh')
+
     def _append_coord(self, msg):
         self.coord_log.configure(state='normal')
         self.coord_log.insert('end', msg + '\n')
@@ -1176,278 +1083,18 @@ class QwenPoolApplet:
                 self.events.put(('coord_log', 'ERROR: ' + str(exc)))
         threading.Thread(target=work, daemon=True).start()
 
-    # ---- API keys & Swarm Proxy modal (T3 Code dark) ----
-    def open_api_keys(self):
-        bridge = self.bridge
-        if not bridge or bridge.closed:
-            return
-        if self.key_window and self.key_window.winfo_exists():
-            self.key_window.lift()
-            return
-        win = self.key_window = tk.Toplevel(self.win)
-        win.title('QwenPool — API keys & Swarm Proxy')
-        win.configure(bg=BG_APP)
-        win.geometry(f'{int(700 * self.scale)}x{int(680 * self.scale)}')
-        win.minsize(int(600 * self.scale), int(560 * self.scale))
+    # ---- Stability & Tray ----
+    def _toggle_auto_reconnect(self):
+        enabled = self.auto_reconnect.get()
+        for sup in self.supervisors.values():
+            sup.set_auto_reconnect(enabled)
+        self.tray.set_auto_reconnect(enabled)
 
-        def copy(value, btn=None, orig='Copy'):
-            win.clipboard_clear()
-            win.clipboard_append(value)
-            if btn:
-                btn.configure(text='Copied')
-                win.after(1100, lambda: btn.winfo_exists() and btn.configure(text=orig))
-
-        wrap = tk.Frame(win, bg=BG_APP, padx=16, pady=14)
-        wrap.pack(fill='both', expand=True)
-        tk.Label(wrap, text='API keys & Swarm Proxy', bg=BG_APP, fg=TEXT,
-                 font=(self.ui_font, 14, 'bold')).pack(anchor='w')
-        pstatus = tk.StringVar()
-        pstatus_lbl = tk.Label(wrap, textvariable=pstatus, bg=BG_APP, fg=GREEN,
-                               font=(self.mono_font, 8, 'bold'))
-        pstatus_lbl.pack(anchor='w', pady=(2, 10))
-
-        # Proxy card
-        pcard = _card(wrap, pad=(12, 10))
-        pcard.pack(fill='x', pady=(0, 10))
-        urow = tk.Frame(pcard, bg=BG_CARD)
-        urow.pack(fill='x')
-        tk.Label(urow, text='BASE URL', width=10, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        url_ent = ttk.Entry(urow, style='Dark.TEntry', font=(self.mono_font, 9))
-        url_ent.pack(side='left', fill='x', expand=True, padx=6)
-        ucopy = _flat_btn(urow, 'Copy', lambda: copy(url_ent.get(), ucopy, 'Copy'),
-                          font=(self.ui_font, 8), padx=9, pady=3)
-        ucopy.pack(side='right')
-
-        prow = tk.Frame(pcard, bg=BG_CARD)
-        prow.pack(fill='x', pady=(8, 4))
-        tk.Label(prow, text='BIND', width=10, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        binds = ['127.0.0.1']
-        if self.own and self.own.get('ip') and self.own['ip'] not in binds:
-            binds.append(self.own['ip'])
-        bind_var = tk.StringVar(value=bridge.bind_host if bridge.bind_host in binds else '127.0.0.1')
-        ttk.Combobox(prow, textvariable=bind_var, values=binds, state='readonly',
-                     style='Dark.TCombobox', width=16, font=(self.mono_font, 9)).pack(side='left', padx=(6, 10))
-        tk.Label(prow, text='PORT', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        port_var = tk.StringVar(value=str(bridge.port))
-        ttk.Entry(prow, textvariable=port_var, style='Dark.TEntry', width=8,
-                  font=(self.mono_font, 9)).pack(side='left', padx=(6, 10))
-        proxy_btn = _flat_btn(prow, 'Start proxy', None, primary=True,
-                              font=(self.ui_font, 8, 'bold'), padx=12, pady=4)
-        proxy_btn.pack(side='right')
-
-        hosts_hdr = tk.Frame(pcard, bg=BG_CARD)
-        hosts_hdr.pack(fill='x', pady=(8, 2))
-        tk.Label(hosts_hdr, text='SWARM MODEL IDS', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        _flat_btn(hosts_hdr, 'Refresh', self.refresh_hosts,
-                  font=(self.ui_font, 8), padx=8, pady=2).pack(side='right')
-        hosts_box = tk.Frame(pcard, bg=BG_CARD)
-        hosts_box.pack(fill='x')
-
-        # Generate key card
-        gcard = _card(wrap, pad=(12, 10))
-        gcard.pack(fill='x', pady=(0, 10))
-        tk.Label(gcard, text='GENERATE KEY (UNLIMITED FULL-SWARM ACCESS)', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(anchor='w')
-        nrow = tk.Frame(gcard, bg=BG_CARD)
-        nrow.pack(fill='x', pady=(6, 6))
-        tk.Label(nrow, text='LABEL', width=10, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        name_ent = ttk.Entry(nrow, style='Dark.TEntry', font=(self.ui_font, 9))
-        name_ent.pack(side='left', fill='x', expand=True, padx=6)
-        scope_var = tk.StringVar(value='all')
-        scope_checks = {}
-        ttk.Radiobutton(gcard, text='Full swarm (all hosts + qwenpool/auto + newly joined)',
-                        variable=scope_var, value='all', style='Dark.TRadiobutton',
-                        command=lambda: render_hosts()).pack(anchor='w')
-        ttk.Radiobutton(gcard, text='Restrict to selected hosts',
-                        variable=scope_var, value='selected', style='Dark.TRadiobutton',
-                        command=lambda: render_hosts()).pack(anchor='w')
-        checks_box = tk.Frame(gcard, bg=BG_CARD, padx=18)
-        checks_box.pack(fill='x')
-
-        # Active keys card
-        kcard = _card(wrap, pad=(12, 10))
-        kcard.pack(fill='both', expand=True, pady=(0, 10))
-        tk.Label(kcard, text='ACTIVE KEYS', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 5))
-        ktree = ttk.Treeview(kcard, columns=('id', 'access', 'uses', 'created'),
-                             selectmode='browse', style='Dark.Treeview', height=4)
-        ktree.heading('#0', text='Label')
-        ktree.heading('id', text='Key ID')
-        ktree.heading('access', text='Scope')
-        ktree.heading('uses', text='Uses')
-        ktree.heading('created', text='Time')
-        ktree.column('#0', width=int(130 * self.scale))
-        ktree.column('id', width=int(110 * self.scale))
-        ktree.column('access', width=int(130 * self.scale))
-        ktree.column('uses', width=int(55 * self.scale), anchor='center')
-        ktree.column('created', width=int(75 * self.scale), anchor='center')
-        ktree.pack(fill='both', expand=True)
-
-        def refresh_keys():
-            sel = ktree.selection()
-            ktree.delete(*ktree.get_children())
-            for item in bridge.list_keys():
-                scope = 'Full swarm' if item['allowed'] is None else f"{len(item['allowed'])} selected"
-                ktree.insert('', 'end', iid=item['id'], text=item['name'],
-                             values=(item['id'], scope, item['requests'], item['last_used'] or item['created']))
-            if sel and ktree.exists(sel[0]):
-                ktree.selection_set(sel[0])
-            self._sync_caller_controls()
-
-        def render_hosts():
-            url_ent.configure(state='normal')
-            url_ent.delete(0, 'end')
-            url_ent.insert(0, bridge.url)
-            url_ent.configure(state='readonly')
-            if bridge.is_running():
-                pstatus.set(f'● PROXY ONLINE  •  {bridge.url}')
-                pstatus_lbl.configure(fg=GREEN)
-                proxy_btn.configure(text='Stop proxy', bg=BTN_GHOST, fg=RED)
-            else:
-                pstatus.set('○ PROXY STOPPED  •  Click Start proxy or Generate key')
-                pstatus_lbl.configure(fg=TEXT_DIM)
-                proxy_btn.configure(text='Start proxy', bg=BTN_PRIMARY, fg=BTN_PRIMARY_FG)
-            for c in hosts_box.winfo_children():
-                c.destroy()
-            for c in checks_box.winfo_children():
-                c.destroy()
-            routes, info = bridge.routes_snapshot()
-            r0 = tk.Frame(hosts_box, bg=BG_CARD)
-            r0.pack(fill='x', pady=2)
-            tk.Label(r0, text=f"Auto [{len(routes)}]", width=18, anchor='w', bg=BG_CARD, fg=GREEN,
-                     font=(self.mono_font, 8, 'bold')).pack(side='left')
-            e0 = ttk.Entry(r0, style='Dark.TEntry', font=(self.mono_font, 8))
-            e0.insert(0, caller_api.AUTO_MODEL)
-            e0.configure(state='readonly')
-            e0.pack(side='left', fill='x', expand=True, padx=4)
-            b0 = _flat_btn(r0, 'Copy', None, font=(self.ui_font, 8), padx=8, pady=2)
-            b0.configure(command=lambda b=b0: copy(caller_api.AUTO_MODEL, b, 'Copy'))
-            b0.pack(side='right')
-            en = scope_var.get() == 'selected'
-            for mid in routes:
-                friendly = info.get(mid, {}).get('name', mid)
-                r = tk.Frame(hosts_box, bg=BG_CARD)
-                r.pack(fill='x', pady=2)
-                tk.Label(r, text=friendly[:18], width=18, anchor='w', bg=BG_CARD, fg=TEXT_MUTED,
-                         font=(self.mono_font, 8)).pack(side='left')
-                ent = ttk.Entry(r, style='Dark.TEntry', font=(self.mono_font, 8))
-                ent.insert(0, mid)
-                ent.configure(state='readonly')
-                ent.pack(side='left', fill='x', expand=True, padx=4)
-                btn = _flat_btn(r, 'Copy', None, font=(self.ui_font, 8), padx=8, pady=2)
-                btn.configure(command=lambda m=mid, b=btn: copy(m, b, 'Copy'))
-                btn.pack(side='right')
-                v = scope_checks.setdefault(mid, tk.BooleanVar(value=True))
-                ttk.Checkbutton(checks_box, text=f'{friendly} ({mid})', variable=v,
-                                style='Dark.TCheckbutton',
-                                state='normal' if en else 'disabled').pack(anchor='w')
-
-        def toggle_proxy():
-            if bridge.is_running():
-                bridge.stop_proxy()
-            else:
-                try:
-                    bridge.start_proxy(bind_host=bind_var.get().strip(), port=int(port_var.get().strip()))
-                except (OSError, RuntimeError, ValueError) as exc:
-                    messagebox.showerror('Proxy error', str(exc), parent=win)
-                    return
-            render_hosts()
-            self._sync_caller_controls()
-
-        proxy_btn.configure(command=toggle_proxy)
-
-        def create_key():
-            allowed = None
-            if scope_var.get() == 'selected':
-                routes, _ = bridge.routes_snapshot()
-                allowed = [m for m in routes if scope_checks.get(m) and scope_checks[m].get()]
-                if not allowed:
-                    messagebox.showwarning('No host selected', 'Select at least one host.', parent=win)
-                    return
-            try:
-                if not bridge.is_running():
-                    bridge.start_proxy(bind_host=bind_var.get().strip(), port=int(port_var.get().strip()))
-                label, key = bridge.issue(name=name_ent.get().strip(), allowed_models=allowed)
-            except (OSError, RuntimeError, ValueError) as exc:
-                messagebox.showerror('API error', str(exc), parent=win)
-                return
-            name_ent.delete(0, 'end')
-            render_hosts()
-            refresh_keys()
-            sample = caller_api.AUTO_MODEL if allowed is None else allowed[0]
-            pop = tk.Toplevel(win)
-            pop.title('API key created')
-            pop.configure(bg=BG_APP)
-            pad = tk.Frame(pop, bg=BG_APP, padx=18, pady=14)
-            pad.pack(fill='both', expand=True)
-            tk.Label(pad, text='Copy this API key now (shown once)', bg=BG_APP, fg=TEXT,
-                     font=(self.ui_font, 11, 'bold')).pack(anchor='w')
-            tk.Label(pad, text=f'ID: {label}   •   Proxy: {bridge.url}', bg=BG_APP, fg=TEXT_MUTED,
-                     font=(self.mono_font, 8)).pack(anchor='w', pady=(3, 8))
-            kb = ttk.Entry(pad, style='Dark.TEntry', width=66, font=(self.mono_font, 9))
-            kb.insert(0, key)
-            kb.configure(state='readonly')
-            kb.pack(fill='x', pady=(0, 10))
-            pr = tk.Frame(pad, bg=BG_APP)
-            pr.pack(fill='x')
-            ck = _flat_btn(pr, 'Copy key', None, primary=True, font=(self.ui_font, 9, 'bold'))
-            ck.configure(command=lambda: copy(key, ck, 'Copy key'))
-            ck.pack(side='left')
-            cc = _flat_btn(pr, 'Copy cURL', None, font=(self.ui_font, 9))
-            cc.configure(command=lambda: copy(_curl_snippet(bridge.url, sample, key), cc, 'Copy cURL'))
-            cc.pack(side='left', padx=6)
-            _flat_btn(pr, 'Done', pop.destroy, font=(self.ui_font, 9)).pack(side='right')
-            pop.grab_set()
-
-        _flat_btn(gcard, 'Generate API key', create_key, primary=True,
-                  font=(self.ui_font, 9, 'bold'), padx=12, pady=5).pack(anchor='w', pady=(6, 0))
-
-        kb = tk.Frame(kcard, bg=BG_CARD)
-        kb.pack(fill='x', pady=(8, 0))
-        _flat_btn(kb, 'Revoke selected', lambda: (ktree.selection() and bridge.revoke(ktree.selection()[0]), refresh_keys()),
-                  danger=True, font=(self.ui_font, 8, 'bold'), padx=10, pady=4).pack(side='left')
-        _flat_btn(kb, 'Revoke all', lambda: (bridge.key_count() and bridge.revoke_all(), refresh_keys()),
-                  danger=True, font=(self.ui_font, 8), padx=10, pady=4).pack(side='left', padx=6)
-
-        srow = tk.Frame(wrap, bg=BG_APP)
-        srow.pack(fill='x')
-        tk.Label(srow, text='SNIPPETS', bg=BG_APP, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left', padx=(0, 8))
-        def smodels():
-            r, _ = bridge.routes_snapshot()
-            return [caller_api.AUTO_MODEL] + list(r) if r else [caller_api.AUTO_MODEL]
-        bc = _flat_btn(srow, 'Copy cURL', None, font=(self.ui_font, 8), padx=9, pady=4)
-        bc.configure(command=lambda: copy(_curl_snippet(bridge.url, smodels()[0]), bc, 'Copy cURL'))
-        bc.pack(side='left', padx=(0, 6))
-        bo = _flat_btn(srow, 'Copy OpenCode JSON', None, font=(self.ui_font, 8), padx=9, pady=4)
-        bo.configure(command=lambda: copy(_opencode_snippet(bridge.url, smodels()), bo, 'Copy OpenCode JSON'))
-        bo.pack(side='left', padx=(0, 6))
-        bp = _flat_btn(srow, 'Copy Python', None, font=(self.ui_font, 8), padx=9, pady=4)
-        bp.configure(command=lambda: copy(_python_snippet(bridge.url, smodels()[0]), bp, 'Copy Python'))
-        bp.pack(side='left')
-
-        self._api_refresh = lambda: (render_hosts(), refresh_keys())
-        render_hosts()
-        refresh_keys()
-
-        def poll():
-            if not win.winfo_exists() or not self.bridge or self.bridge.closed:
-                return
-            refresh_keys()
-            win.after(1000, poll)
-        poll()
-
-    # ---- Tray / Window lifecycle ----
     def hide_to_tray(self):
         if self.tray.available:
             self.hidden = True
             self.win.withdraw()
-            self.tray.notify('QwenPool running', f'{self.role.get().title()} stays active in the system tray.')
+            self.tray.notify('QwenPool running', 'Active roles continue running in the system tray.')
 
     def show_window(self):
         self.hidden = False
@@ -1463,7 +1110,11 @@ class QwenPoolApplet:
 
     def quit_app(self):
         self.quitting = True
-        self.stop_active()
+        for sup in self.supervisors.values():
+            sup.stop(timeout=2.0)
+        if self.bridge:
+            self.bridge.close()
+            self.bridge = None
         self.tray.stop()
         self.win.destroy()
 
@@ -1471,7 +1122,7 @@ class QwenPoolApplet:
         if action == 'show':
             self.show_window()
         elif action == 'toggle':
-            if self.supervisor.is_running():
+            if self.supervisors[self.active_role].is_running():
                 self.stop_active()
             else:
                 self.start_active()
@@ -1479,8 +1130,7 @@ class QwenPoolApplet:
             self.restart_active()
         elif action == 'apikeys':
             self.show_window()
-            if self.bridge:
-                self.open_api_keys()
+            self.switch_role('user')
         elif action == 'toggle_auto':
             self.auto_reconnect.set(not self.auto_reconnect.get())
             self._toggle_auto_reconnect()
@@ -1495,87 +1145,18 @@ class QwenPoolApplet:
             self._on_scan_done(*self.scans.get_nowait())
         while not self.events.empty():
             kind, data = self.events.get_nowait()
-            if kind == 'supervisor_state':
-                st, detail = data
-                self.sup_state = st
-                self.sup_detail = detail or ''
+            if kind == 'sup':
+                r, st, detail = data
                 col = STATE_COLORS.get(st, TEXT_DIM)
-                lbl = STATE_LABELS.get(st, st.upper())
-                self.brand_dot.configure(fg=col)
-                self.state_pill.configure(text=lbl, fg=col)
-                if self.role.get() == 'host':
-                    self.host_m_status.set(lbl.title())
-                if st == 'reconnecting' and detail:
-                    self.status_var.set(f'Reconnecting ({detail})')
-                elif st == 'online':
-                    self.status_var.set(f'{self.role.get().title()} online')
-                elif st == 'error' and detail:
-                    self.status_var.set(detail)
-                self._update_header_buttons()
-            elif kind == 'bridge':
-                self.bridge = data
-                self.connected = True
-                self._sync_caller_controls()
-                self._render_chat()
-            elif kind == 'catalog':
-                added, removed = data
-                self._sync_caller_controls()
-                if self.key_window and self.key_window.winfo_exists() and hasattr(self, '_api_refresh'):
-                    self._api_refresh()
-                self.status_var.set(f'Refreshed (+{len(added)} / -{len(removed)}). API keys remain valid.')
-            elif kind == 'host_busy':
-                hid, busy = data
-                self.host_busy[hid] = busy
-                if busy:
-                    self.chat_calling.add(hid)
-                else:
-                    self.chat_calling.discard(hid)
-                self._sync_caller_controls()
-            elif kind == 'host_cleared':
-                self.transcripts[data] = []
-                if not self.all_hosts.get() and self.current_host_id() == data:
-                    self._render_chat()
-            elif kind == 'host_reply':
-                hid, reply, elapsed, err = data
-                self.chat_reqs += 1
-                self.chat_latency_sum += max(0.0, elapsed)
-                if err:
-                    self.chat_errors += 1
-                elif reply:
-                    self.chat_tokens += caller_api._estimate_tokens(reply)
-                _, info = self.bridge.routes_snapshot() if self.bridge else ({}, {})
-                name = info.get(hid, {}).get('name', hid)
-                tag = f'{name}  •  {elapsed:.1f}s'
-                if err:
-                    self._append_chat(hid, tag + '  ERROR', err, tag='error')
-                    if self.all_hosts.get():
-                        self._append_chat(None, tag + '  ERROR', err, tag='error', to_all=True)
-                else:
-                    self._append_chat(hid, tag, reply, tag='assistant')
-                    if self.all_hosts.get():
-                        self._append_chat(None, tag, reply, tag='assistant', to_all=True)
-            elif kind == 'auto_approved':
-                self.host_reqs += 1
-                self.host_pending_ts[data] = time.monotonic()
-                self._append_host('Auto-approved request', f'Job {data} running locally.', tag='title')
-            elif kind == 'host_served':
-                self.host_latency_sum += max(0.0, float(data))
-                if self.host_reqs:
-                    self.host_m_lat.set(f'{(self.host_latency_sum / self.host_reqs):.2f}s')
-            elif kind == 'review':
-                self._append_host('Review request', data, tag='warn')
-                self.host_approve_btn.configure(state='normal')
-                self.host_decline_btn.configure(state='normal')
-            elif kind == 'status':
-                self.status_var.set(str(data))
-                if self.role.get() == 'host':
-                    self._append_host('Status', str(data), tag='title')
-            elif kind == 'error':
-                self.status_var.set(str(data))
-                if self.role.get() == 'host':
-                    self._append_host('Error', str(data), tag='error')
-                elif self.role.get() == 'user':
-                    self._set_chat_text('Connection error', str(data), tag='error')
+                self.role_dots[r].configure(fg=col)
+                if r == 'host':
+                    self.host_m_status.set(STATE_LABELS.get(st, st.upper()).title())
+                if r == self.active_role:
+                    if st == 'reconnecting' and detail:
+                        self.status_var.set(f'{r.title()} reconnecting ({detail})')
+                    elif st == 'error' and detail:
+                        self.status_var.set(f'{r.title()} error: {detail}')
+                    self._update_header_buttons()
             elif kind == 'ts_login_done':
                 ok, msg = data
                 self._ts_logging_in = False
@@ -1584,8 +1165,27 @@ class QwenPoolApplet:
                     self.scan_peers()
                 elif not self.own:
                     self.ts_login_btn.configure(text='Sign in to Tailscale', state='normal')
+            elif kind == 'caller_ready':
+                self.url_ent.configure(state='normal')
+                self.url_ent.delete(0, 'end')
+                self.url_ent.insert(0, data)
+                self.url_ent.configure(state='readonly')
+                self.status_var.set(f'Swarm proxy online at {data}')
+            elif kind == 'host_status':
+                self._append_host('Status', str(data))
+            elif kind == 'host_auto_approved':
+                self.host_reqs += 1
+                self.host_m_reqs.set(str(self.host_reqs))
+                self._append_host('Auto-approved request', f'Job {data} running locally.')
+            elif kind == 'host_served':
+                self.host_latency_sum += max(0.0, float(data))
+                if self.host_reqs:
+                    self.host_m_lat.set(f'{(self.host_latency_sum / self.host_reqs):.2f}s')
+            elif kind == 'host_review':
+                self._append_host('Review request', data, tag='warn')
+                self.host_approve_btn.configure(state='normal')
+                self.host_decline_btn.configure(state='normal')
             elif kind == 'coord_ready':
-                self.status_var.set('Coordinator listening on ' + data)
                 self._append_coord('Listening on ' + data)
                 self._coord_action('Refresh')
             elif kind == 'coord_log':
@@ -1603,54 +1203,56 @@ class QwenPoolApplet:
                     self.coord_tree.selection_set(sel[0])
                 self._update_coord_buttons()
 
-        snap = self.supervisor.snapshot()
-        self.uptime_lbl.configure(text=f"UP {supervisor.format_uptime(snap['uptime'])}")
-        self.retries_lbl.configure(text=f"RETRY {snap['reconnects']}")
-        # Update host analytics cards
-        if self.host_reqs:
-            self.host_m_reqs.set(f"{self.host_reqs}")
-        # Update caller analytics cards (combined chat + API proxy!)
+        # Live aggregate Caller analytics (no specific desktop names/IPs!)
         bm = self.bridge.metrics_snapshot() if (self.bridge and not self.bridge.closed) else {
             'requests': 0, 'active': 0, 'calling_hosts': 0, 'errors': 0, 'avg_latency': 0.0, 'tokens': 0
         }
-        total_reqs = self.chat_reqs + bm['requests']
-        total_errs = self.chat_errors + bm['errors']
-        total_toks = self.chat_tokens + bm['tokens']
-        calling_now = max(len(self.chat_calling), bm['calling_hosts'])
-        total_hosts = len(self.route_ids)
-        self.caller_m_calling.set(f'{calling_now} / {total_hosts}')
-        self.caller_m_reqs.set(str(total_reqs))
-        self.caller_m_err.set(str(total_errs))
-        self.caller_m_tok.set(f'{total_toks:,}')
-        done_chat = max(0, self.chat_reqs)
-        done_api = max(0, bm['requests'] - bm['active'])
-        if (done_chat + done_api) > 0:
-            total_lat = self.chat_latency_sum + (bm['avg_latency'] * done_api)
-            self.caller_m_lat.set(f'{(total_lat / (done_chat + done_api)):.1f}s')
+        with self.caller_routes_lock:
+            host_count = self.caller_host_count
+        self.caller_m_hosts.set(str(host_count))
+        self.caller_m_calling.set(str(bm['calling_hosts']))
+        self.caller_m_reqs.set(str(bm['requests']))
+        self.caller_m_tok.set(f"{bm['tokens']:,}")
+        self.caller_m_err.set(str(bm['errors']))
+        self.caller_m_lat.set(f"{bm['avg_latency']:.1f}s" if (bm['requests'] - bm['active']) > 0 else '—')
+        if self.bridge and self.bridge.is_running():
+            self.proxy_status_lbl.configure(text=f'● ONLINE  •  {self.bridge.url}', fg=GREEN)
         else:
-            self.caller_m_lat.set('—')
+            self.proxy_status_lbl.configure(text='○ STOPPED', fg=TEXT_DIM)
+        self._refresh_keys_table()
+
+        # Update sidebar badge + telemetry for active role
+        active_snap = self.supervisors[self.active_role].snapshot()
+        col = STATE_COLORS.get(active_snap['state'], TEXT_DIM)
+        self.brand_dot.configure(fg=col)
+        self.state_pill.configure(text=STATE_LABELS.get(active_snap['state'], 'IDLE'), fg=col)
+        self.uptime_lbl.configure(text=f"UP {supervisor.format_uptime(active_snap['uptime'])}")
+        self.retries_lbl.configure(text=f"RETRY {active_snap['reconnects']}")
+
         if self.coord_broker is not None:
             items = self.coord_broker.swarm_summary()
             if items:
                 txt = ', '.join(f"{n} ({m}{', busy' if b else ''})" for n, m, b in items)
                 self.swarm_var.set(f'Swarm hosts: {len(items)} / 64 online  —  {txt}')
             else:
-                self.swarm_var.set('Swarm hosts: 0 / 64 online  —  Waiting for hosts')
+                self.swarm_var.set('Swarm hosts: 0 / 64 online  —  Admin relay active')
 
-        # Update tray tooltip when state changes
-        tray_key = (snap['state'], self.role.get(), len(self.route_ids))
-        if tray_key != self.last_tray_state:
-            self.last_tray_state = tray_key
-            extra = f" ({len(self.route_ids)} hosts)" if (self.role.get() == 'user' and self.route_ids) else ''
-            self.tray.set_state(snap['state'], f"QwenPool - {self.role.get().title()} {snap['state'].title()}{extra}")
-
-        # Auto-poll Tailscale while offline so browser login connects automatically.
+        # Auto-poll Tailscale while offline
         if not self.own and not self.scanning and self._ts_next_poll and time.monotonic() >= self._ts_next_poll:
             self._ts_next_poll = time.monotonic() + 5.0
             self.scan_peers()
 
+        # Tray status reflects combined online roles
+        online_roles = [r for r, s in self.supervisors.items() if s.snapshot()['state'] == 'online']
+        tray_state = 'online' if online_roles else active_snap['state']
+        tray_key = (tray_state, tuple(online_roles), host_count)
+        if tray_key != self.last_tray_state:
+            self.last_tray_state = tray_key
+            tip = f"QwenPool - Active: {', '.join(r.title() for r in online_roles)}" if online_roles else f"QwenPool - {tray_state.title()}"
+            self.tray.set_state(tray_state, tip)
+
         if not self.quitting:
-            self.win.after(150, self._tick)
+            self.win.after(200, self._tick)
 
 
 def main(argv=None):
