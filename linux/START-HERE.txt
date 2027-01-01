@@ -1,0 +1,23 @@
+# QwenPool for Linux
+
+Extract the whole tar.gz into a folder you own. Open a terminal in QwenPool-Linux and run:
+
+    ./start.sh
+
+If your file manager drops executable permissions, use bash start.sh. Run as your normal account. No pip environment or system-wide QwenPool install is required. Use ./Check.sh for an offline test or ./start.sh local for simulated local chat.
+
+## Joining an existing coordinator
+
+Use the same network and coordinator protocol on Linux and Windows. If the coordinator already runs on another computer, leave it running.
+
+* Run ./Host.sh to offer a model. Select the coordinator, verify its address with the admin, approve and register. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. Enter its key only on the host.
+* Run ./User.sh to chat. Choose the same coordinator after the host registers. The host reviews each request. Both coordinator and host can read messages.
+* Run ./Coordinator.sh only on the machine administering the pool. It listens on the local Tailscale IPv4 address, TCP 18766. Approve each device separately as Host or Caller. Allow hosts and callers to connect only to the coordinator in the tailnet policy. No direct connection between them is needed.
+
+## Terminal and desktop
+
+The launcher chooses a graphical window when a working display and Tk are available. Add --terminal to any role to use a terminal or SSH session. On the coordinator, type approve host 1 or approve caller 2 using the numbers shown after verifying the device IDs. Use revoke caller 2 to remove access. Enter refreshes the list. On a client select the coordinator by number or type revoke 1. Use /exit to leave chat or Ctrl+C to stop hosting.
+
+Python 3.10+, Bash, sha256sum and native Linux Tailscale are required for network roles. Tk is optional. The launcher asks before installing packages from configured repositories. If Tailscale is unavailable, install it from https://tailscale.com/download/linux then sign in to the intended tailnet. WSL does not automatically use the Windows Tailscale identity. Keep private state in a Linux home directory. Saved decisions use ~/.local/share/QwenPoolDevices and real backend settings use ~/.local/share/QwenPoolQuick.
+
+Only one host can register at a time. Use separate trusted devices for the three roles. This archive includes the same application files as the Windows coordinator release.

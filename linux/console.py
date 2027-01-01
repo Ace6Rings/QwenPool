@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
+"""Interactive coordinator, host and caller without a graphical display."""
+import queue
+import sys
+import threading
+
+import device_link
+import hub
+import identity
+import pool
+
+
+def clean(value):
+    return ''.join(c if c.isprintable() or c == '\n' else '?' for c in str(value))
+
+
+def describe(peer):
+    return clean("{name}  {ip}  ID {id}".format(**peer))
+
+
+def confirm(message):
+    return input(clean(message) + ' [y/N] ').strip().lower() in ('y', 'yes')
+
+
+def choose(rows, number):
+    if number.isascii() and number.isdecimal() and len(number) <= 6 and 1 <= int(number) <= len(rows):
+        return rows[int(number)-1]
+    print('Choose a device number from the list.')
+
+
+def coordinator():
+    from directory import Directory
+    directory = Directory()
+    with hub.serve(directory.own, directory.authorize, lambda msg: print(clean(msg), flush=True)) as port:
+        print(f'Coordinator on {describe(directory.own)}  TCP {port}')
+        print('Verify the device ID with its owner before approving a role.')
+        while True:
+            rows = directory.rows()
+            for n, (peer, online, host, caller) in enumerate(rows, 1):
+                print(f"{n}. {describe(peer)}  {'online' if online else 'offline'}  Host {host}  Caller {caller}")
+            if not rows:
+                print('No devices visible. Check Tailscale approvals and TCP 18766 access.')
+            print('Examples: approve host 1, approve caller 2, deny host 1, revoke caller 2')
+            command = input('Enter to refresh, q to stop > ').strip().lower().split()
+            if command in (['q'], ['/exit']):
+                return
+            if not command or command == ['refresh']:
+                continue
+            if (len(command) != 3 or command[0] not in ('approve', 'deny', 'revoke')
+                    or command[1] not in ('host', 'caller', 'user')):
+                print('Use an action, role and device number.')
+                continue
+            action, role, number = command
+            row = choose(rows, number)
+            if not row:
+                continue
+            if action == 'approve' and not row[1]:
+                print('The device must be online before approval.')
+                continue
+            if confirm(f'{action.title()} {role} access for {describe(row[0])}?'):
+                directory.change(row[0], 'user' if role == 'caller' else role, action.title())
+
+
+def session(role, own, peer, real):
+    events, answers, stop = queue.Queue(), queue.Queue(), threading.Event()
+    worker = threading.Thread(target=device_link.start, daemon=True,
+                              args=(role, own, peer, real, True, events, stop, answers))
+    # During dedicated model setup the worker owns stdin for its private key prompt.
+    worker.start()
+    failed = False
+    try:
+        while True:
+            try:
+                kind, text = events.get(timeout=.3)
+            except queue.Empty:
+                if not worker.is_alive() and events.empty():
+                    raise RuntimeError('Session ended unexpectedly.')
+                continue
+            if kind == 'error':
+                failed = True
+                print(clean(text), file=sys.stderr)
+            elif kind == 'done':
+                return int(failed)
+            elif not stop.is_set():
+                if kind == 'review' and role == 'host':
+                    print('\nReview this entire request before running it.')
+                    print(clean(text))
+                    answers.put(confirm('Approve this request once?'))
+                elif kind in ('ready', 'reply') and role == 'user':
+                    print(('Assistant > ' if kind == 'reply' else '') + clean(text))
+                    if kind == 'ready':
+                        print('Type /new to clear history or /exit to leave.')
+                    while not stop.is_set():
+                        prompt = input('You > ').strip()
+                        if prompt == '/exit':
+                            return 0
+                        if prompt:
+                            answers.put(prompt)
+                            break
+                elif kind == 'status' and not (real and text.startswith('Enter the dedicated model')):
+                    print(clean(text), flush=True)
+    finally:
+        stop.set()
+        worker.join(6)
+
+
+def client(role):
+    store = identity.Store()
+    while True:
+        own, peers = identity.snapshot()
+        print(f'\nThis PC: {describe(own)}')
+        online = {p['id']: p for p in peers}
+        saved = {p['id']: (p, status) for p, status in store.decisions(own, role)}
+        rows = list(peers) + [p for p, _ in saved.values() if p['id'] not in online]
+        for n, peer in enumerate(rows, 1):
+            status = saved.get(peer['id'], (None, 'new'))[1]
+            if status == 'approved' and not store.trusted(own, peer, role):
+                status = 'changed'
+            print(f"{n}. {describe(peer)}  {status}  {'online' if peer['id'] in online else 'offline'}")
+        if not rows:
+            print('No devices visible. Join the same tailnet and ask the admin to approve this PC.')
+        print('Select only the coordinator. Verify its ID with your admin.')
+        cmd = input('Number to connect, deny N, revoke N, Enter to refresh, q to quit > ').lower().split()
+        if cmd in (['q'], ['/exit']):
+            return 0
+        if not cmd:
+            continue
+        if len(cmd) > 2 or (len(cmd) == 2 and cmd[0] not in ('deny', 'revoke')):
+            print('Use a number, deny N or revoke N.')
+            continue
+        peer = choose(rows, cmd[-1])
+        if not peer:
+            continue
+        if len(cmd) == 2:
+            if confirm(f'{cmd[0].title()} this coordinator for the local {role} role: {describe(peer)}?'):
+                method = store.deny if cmd[0] == 'deny' else store.revoke
+                method(own, peer, role)
+            continue
+        if peer['id'] not in online:
+            print('Coordinator offline. Refresh after it connects.')
+            continue
+        if not store.trusted(own, peer, role):
+            if not confirm(f'Approve and remember coordinator {describe(peer)} for {role} sessions?'):
+                continue
+            current, live = identity.snapshot()
+            if not device_link.matches(own, current) or not any(device_link.matches(peer, p) for p in live):
+                print('Device changed. Verify the refreshed list.')
+                continue
+            store.remember(own, peer, role)
+        if role == 'host':
+            choice = input('Model: Enter for simulation, R for dedicated llama.cpp, Q to cancel > ').strip().lower()
+            if choice not in ('', 'r'):
+                continue
+            if not confirm(f'Register with {describe(peer)} and review each request?'):
+                continue
+            print('Ctrl+C stops hosting. To revoke a saved decision, reopen the launcher and use revoke N.')
+            return session(role, own, peer, choice == 'r')
+        if confirm(f'Connect to {describe(peer)}? The coordinator and host can read your prompts.'):
+            return session(role, own, peer, False)
+
+
+def main(role):
+    if role not in ('host', 'user', 'coordinator'):
+        raise ValueError('Unknown role.')
+    if not sys.stdin.isatty():
+        raise RuntimeError('Open an interactive terminal to review approvals.')
+    try:
+        if role == 'coordinator':
+            coordinator()
+            return 0
+        return client(role)
+    except (KeyboardInterrupt, EOFError):
+        print('\nSession stopped.')
+        return 0
+    except (RuntimeError, ValueError, OSError, pool.PoolError) as exc:
+        print('Cannot continue:', clean(exc), file=sys.stderr)
+        return 1
