@@ -76,9 +76,17 @@ class MetricsTests(unittest.TestCase):
 class DirectSwarmTests(unittest.TestCase):
     def test_direct_host_and_caller_no_coordinator(self):
         import ipaddress
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
         from unittest.mock import patch
         import direct_swarm
         import device_wire as wire
+
+        # Use real private-directory validation and an isolated state root,
+        # not the runner's actual LocalAppData or the developer's devices.
+        tmp = TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(tmp.cleanup)
+        state = Path(tmp.name) / 'worker' / 'state'
 
         own = {'id': 'self-node', 'tail': 'team', 'ip': '127.0.0.1', 'user': '1', 'name': 'Ace'}
         stop = threading.Event()
@@ -90,6 +98,7 @@ class DirectSwarmTests(unittest.TestCase):
 
         with patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
              patch.object(wire, '_local', side_effect=fake_local), \
+             patch.object(direct_swarm.pool, 'default_state', return_value=state), \
              patch.object(direct_swarm.identity, 'snapshot', return_value=(own, [])):
             with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0,self_ticket='b'*64) as (port, model):
                 self.assertEqual(model, 'qwenpool/demo')
@@ -101,6 +110,7 @@ class DirectSwarmTests(unittest.TestCase):
                     own, peer, rmodel, [{'role': 'user', 'content': 'ping'}], stop, port=rport,self_ticket='b'*64
                 )
                 self.assertEqual(reply, 'direct-ok')
+                self.assertTrue((Path(tmp.name) / 'QwenPoolDevices').is_dir())
                 stop.set()
 
 
