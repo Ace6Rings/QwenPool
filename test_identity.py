@@ -91,3 +91,14 @@ class IdentityTests(unittest.TestCase):
         self.assertFalse(other.trusted(own, peer, 'host'))
         other.forget(own, peer, 'host')
         self.assertFalse(db.trusted(own, peer, 'host'))
+
+    def test_tailnet_owner_verification(self):
+        self.assertTrue(identity._is_owner({'CapMap': {'https://tailscale.com/cap/is-owner': None}}))
+        self.assertTrue(identity._is_owner({'Capabilities': ['https://tailscale.com/cap/is-owner']}))
+        self.assertFalse(identity._is_owner({'CapMap': {'https://tailscale.com/cap/is-admin': None}}))
+        self.assertFalse(identity._is_owner({'CapMap': {}, 'Capabilities': []}))
+        self.assertFalse(identity._is_owner({'CapMap': {'https://tailscale.com/cap/is-owner': None}, 'Tags': ['tag:server']}))
+        identity.require_owner({'is_owner': True})
+        for bad in ({}, {'is_owner': False}, {'is_owner': 'yes'}, None):
+            with self.assertRaises(RuntimeError):
+                identity.require_owner(bad)

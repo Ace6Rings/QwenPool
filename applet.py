@@ -754,8 +754,11 @@ class QwenPoolApplet:
         self.ts_login_btn.pack_forget()
         self._ts_logging_in = False
         self._ts_next_poll = 0.0
+        owner_tag = 'OWNER' if own.get('is_owner') is True else 'MEMBER'
         self.dev_name.configure(text=f"{own['name']}")
-        self.dev_meta.configure(text=f"{own['ip']}  •  {own['id'][:10]}")
+        self.dev_meta.configure(text=f"{own['ip']}  •  {owner_tag}")
+        if self.role.get() == 'coordinator' and own.get('is_owner') is not True:
+            self.status_var.set('Only the Tailscale network owner can run the Coordinator.')
         try:
             self.store = identity.Store()
             role = 'user' if self.role.get() == 'coordinator' else self.role.get()
@@ -860,6 +863,12 @@ class QwenPoolApplet:
             self.status_var.set('Tailscale is not online yet.')
             return
         if role == 'coordinator':
+            try:
+                identity.require_owner(self.own)
+            except RuntimeError as exc:
+                self.status_var.set(str(exc))
+                messagebox.showerror('Coordinator restricted', str(exc), parent=self.win)
+                return
             self.supervisor.start('coordinator', self.own, None, False)
             return
         entry = self._selected_peer()
@@ -896,12 +905,17 @@ class QwenPoolApplet:
     def _update_header_buttons(self):
         running = self.supervisor.is_running()
         role = self.role.get()
-        can_start = bool(self.own) and not running and (role == 'coordinator' or bool(self._selected_peer()))
+        is_owner = bool(self.own and self.own.get('is_owner') is True)
+        can_start = bool(self.own) and not running and (
+            (role == 'coordinator' and is_owner) or (role != 'coordinator' and bool(self._selected_peer()))
+        )
         self.primary_btn.configure(state='normal' if can_start else 'disabled')
         self.restart_btn.configure(state='normal' if running else 'disabled')
         self.stop_btn.configure(state='normal' if running else 'disabled')
         for btn in self.role_btns.values():
             btn.configure(state='normal')
+        if role == 'coordinator' and self.own and not is_owner:
+            self.hdr_sub.configure(text='Restricted: only the Tailscale network owner can run the Coordinator')
 
     # ---- Host model selector ----
     def open_model_selector(self):

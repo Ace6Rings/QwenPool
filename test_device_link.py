@@ -26,7 +26,8 @@ class SessionTest(unittest.TestCase):
             self.assertFalse(link.pinned('host',own,peer,True))
 
     def test_tailnet_auto_allow_and_deny(self):
-        own = dict(id='a', ip='100.64.0.1', tail='team', user='1', name='Ace')
+        own = dict(id='a', ip='100.64.0.1', tail='team', user='1', name='Ace', is_owner=True)
+        member = dict(own, is_owner=False)
         peer = dict(id='b', ip='100.64.0.2', tail='team', user='2', name='PeerPC')
         other_tail = dict(peer, tail='other-team')
         with patch('identity.snapshot', return_value=(own, [peer])), patch('identity.Store') as db:
@@ -41,6 +42,10 @@ class SessionTest(unittest.TestCase):
             db.return_value.denied.return_value = True
             self.assertFalse(link.pinned('user', own, peer, False, allow_tailnet=True))
         import hub_ui
+        # Non-owner MUST be blocked from running Coordinator!
+        with patch('identity.snapshot', return_value=(member, [peer])), patch('identity.Store'):
+            with self.assertRaisesRegex(RuntimeError, 'owner'):
+                hub_ui.Directory()
         with patch('identity.snapshot', return_value=(own, [peer])), patch('identity.Store') as db:
             db.return_value.denied.return_value = False
             db.return_value.trusted.return_value = False

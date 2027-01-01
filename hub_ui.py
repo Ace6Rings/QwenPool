@@ -22,6 +22,7 @@ class Directory:
     """Cache only live identities briefly. Check the on-disk decision for every operation."""
     def __init__(self, allow_tailnet=True):
         self.own, self.peers = identity.snapshot()
+        identity.require_owner(self.own)
         self.store = identity.Store()
         self.allow_tailnet = allow_tailnet
         self.lock = threading.Lock()
@@ -41,6 +42,7 @@ class Directory:
                 current, peers = identity.snapshot()
                 if not device_link.matches(self.own, current):
                     raise RuntimeError('Coordinator identity changed. Restart the coordinator.')
+                identity.require_owner(current)
                 self.peers = peers
                 self.until = time.monotonic() + 1.5
             return self.peers

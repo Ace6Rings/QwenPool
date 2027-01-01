@@ -31,7 +31,7 @@ For the most stable hosting and calling experience, run the **T3 Code-styled Qwe
 * **System tray, Tailscale sign-in & auto-reconnect** — Built-in **Sign in to Tailscale** button when offline (opens official browser SSO via `tailscale up` and auto-detects login every 5s), exponential-backoff reconnection, live uptime/retry counters, tray quick-actions (Start/Stop, Restart, API keys & Proxy, Auto-reconnect toggle, Quit), and optional close-to-tray.
 * **Host view** — One-click **Start hosting**, **Select models** button (synthetic demo or dedicated `llama.cpp` with auto-detected local `.gguf` files), **Auto-approve prompts** toggle (ON by default), and live analytics (`HOST STATUS`, `REQUESTS SERVED`, `AVG LATENCY`, `SELECTED MODEL`).
 * **Caller view** — Live analytics strip (`CALLING HOSTS`, `REQUESTS`, `AVG LATENCY`, `EST. TOKENS`, `ERRORS`), multi-host dropdown, **All hosts** parallel broadcast, **Refresh**, and the **API keys & Proxy** dialog (`qwenpool/auto` load-balancing + unlimited keys).
-* **Coordinator view** — Live `Swarm hosts: X / 64 online` bar, tailnet auto-allow toggle, peer table, and `Approve` / `Deny` / `Revoke` controls.
+* **Coordinator view** — Restricted exclusively to the **Tailscale network owner** (verified live via `https://tailscale.com/cap/is-owner` on an untagged node in `tailscale status --json`). Live `Swarm hosts: X / 64 online` bar, tailnet auto-allow toggle, peer table, and `Approve` / `Deny` / `Revoke` controls.
 * **Build from source** — `python build_applet.py --out dist --name QwenPool-Applet` (uses PyInstaller; see `.github/workflows/build-applet.yml`).
 
 Choose ONE coordinator mode

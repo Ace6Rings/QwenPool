@@ -42,14 +42,42 @@ def _online(node, tail):
                         user=str(user), name=re.sub(r'[^A-Za-z0-9_. -]', '?', name)[:100]))
 
 
+def _is_owner(node):
+    """True only when Tailscale's live control-plane status grants is-owner to this untagged node."""
+    if not isinstance(node, dict) or node.get('Tags'):
+        return False
+    cap_map = node.get('CapMap')
+    if isinstance(cap_map, dict) and 'https://tailscale.com/cap/is-owner' in cap_map:
+        return True
+    caps = node.get('Capabilities')
+    if isinstance(caps, list) and 'https://tailscale.com/cap/is-owner' in caps:
+        return True
+    return False
+
+
+def require_owner(own):
+    if not isinstance(own, dict) or own.get('is_owner') is not True:
+        raise RuntimeError('Only the owner of this Tailscale network can run the Coordinator.')
+
+
 def snapshot():
     state = quicknet._status()
     try:
         net = state['CurrentTailnet']
         tail = net.get('StableID') or net['MagicDNSSuffix']
-        own = _online(state['Self'], tail)
+        self_node = state['Self']
+        own = _online(self_node, tail)
         if not own:
             raise RuntimeError('This PC is offline or its device key expired. Reconnect Tailscale.')
+        own['is_owner'] = _is_owner(self_node)
+        owner_login = None
+        users = state.get('User')
+        if isinstance(users, dict):
+            me = users.get(str(self_node.get('UserID')))
+            if isinstance(me, dict) and isinstance(me.get('LoginName'), str):
+                owner_login = me['LoginName'][:100]
+        if owner_login:
+            own['login'] = owner_login
         peers, ids, ips = [], {own['id']}, {own['ip']}
         for node in (state.get('Peer') or {}).values():
             peer = _online(node, tail)
