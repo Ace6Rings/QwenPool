@@ -2,7 +2,7 @@ QwenPool | Final prototype prerelease
 
 Joining an existing pool
 1. Extract the entire Windows ZIP. Keep the inner ZIP intact. Use a normal Windows account with Python 3.10+ and Tk. Join the intended Tailscale network.
-2. Run User.cmd. Select the coordinator (Ace for the Ace pool), verify its address with the admin, then Approve & remember and Connect. Send Hello. Use /new to clear chat.
+2. Run User.cmd (or QwenPool-Setup.cmd). Select the coordinator (Ace for the Ace pool) and click Connect. Same-tailnet devices do not need manual approval unless denied/revoked. Send Hello. Use /new to clear chat.
 3. If you see a permissions error, run Check-Caller.cmd. Caller approvals now use a separate private folder under LocalAppData/QwenPoolCaller-v1. You may need to approve the coordinator again.
 4. Reconnect after a restart or change of host. Never select a friend's caller PC as coordinator.
 
@@ -17,7 +17,9 @@ Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (1.
 * Supported API: GET /v1/models, GET /v1/models/<id>, and POST /v1/chat/completions with Bearer authentication. Text only (plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (supports stream_options.include_usage) followed by data: [DONE]. System and developer messages become labeled user text. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.
 
 Admin setup
-Allow TCP 18766 to the coordinator only over Tailscale. Verify device identities before granting Host or Caller separately. Refresh to see new peers. Revoke removes future access. Both the coordinator and serving host can read prompts. Only use trusted machines.
+Allow TCP 18766 to the coordinator only over Tailscale. Devices already on the same tailnet can connect automatically without manual approval (the coordinator console itself stays local and secured). Use Deny or Revoke anytime to block a specific device, or untick Allow same-tailnet devices without approval on the coordinator to require explicit approvals. Both the coordinator and serving host can read prompts. Only use trusted machines.
+
+One-file setup: double-click QwenPool-Setup.cmd (or run bash QwenPool-Setup.sh in Git Bash) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, firewall status, and full local self-verification (verify).
 
 Choose ONE coordinator mode
 * Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.

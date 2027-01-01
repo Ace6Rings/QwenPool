@@ -20,11 +20,19 @@ ROLES = {'host': 'Host', 'user': 'Caller'}
 
 class Directory:
     """Cache only live identities briefly. Check the on-disk decision for every operation."""
-    def __init__(self):
+    def __init__(self, allow_tailnet=True):
         self.own, self.peers = identity.snapshot()
         self.store = identity.Store()
+        self.allow_tailnet = allow_tailnet
         self.lock = threading.Lock()
         self.until = 0
+
+    def _allowed(self, peer, role):
+        if self.store.denied(self.own, peer, 'hub-' + role):
+            return False
+        if self.allow_tailnet:
+            return True
+        return self.store.trusted(self.own, peer, 'hub-' + role)
 
     def online(self, fresh=False):
         with self.lock:
@@ -43,7 +51,7 @@ class Directory:
         try:
             for peer in self.online():
                 if (peer['ip'] == ip and peer['tail'] == self.own['tail']
-                        and self.store.trusted(self.own, peer, 'hub-' + role)):
+                        and self._allowed(peer, role)):
                     return peer['id']
         except Exception:
             return None
@@ -55,7 +63,7 @@ class Directory:
         try:
             for peer in self.online():
                 if (peer['ip'] == ip and peer['tail'] == self.own['tail']
-                        and self.store.trusted(self.own, peer, 'hub-' + role)):
+                        and self._allowed(peer, role)):
                     return peer.get('name')
         except Exception:
             return None
@@ -72,7 +80,9 @@ class Directory:
                 if state == 'approved' and key in online and not device_link.matches(peer, online[key]):
                     state = 'changed'
                 states[key, role] = state.title()
-        return [(peer, key in online, *(states.get((key, role), 'New') for role in ROLES))
+        default_online = 'Tailnet' if self.allow_tailnet else 'New'
+        return [(peer, key in online,
+                 *(states.get((key, role), default_online if key in online else 'New') for role in ROLES))
                 for key, peer in sorted(devices.items(), key=lambda item: item[1]['name'].lower())]
 
     def change(self, peer, role, action):
@@ -107,8 +117,18 @@ class Dashboard:
         panel.pack(fill='both', expand=True, padx=14, pady=12)
         tk.Label(panel, textvariable=self.status, bg=WHITE, fg=ACCENT,
                  font=('Segoe UI', 11, 'bold')).pack(anchor='w')
-        tk.Label(panel, text='Hosts provide inference. Callers submit prompts. Both connect here. Approve each role separately.',
-                 bg=WHITE, fg=MUTED).pack(anchor='w', pady=(2, 10))
+        tk.Label(panel, text='Same-tailnet devices can connect automatically unless denied or revoked. Coordinator console stays local and secured.',
+                 bg=WHITE, fg=MUTED).pack(anchor='w', pady=(2, 6))
+        self.tailnet_var = tk.BooleanVar(value=True)
+        def toggle_tailnet():
+            directory = getattr(self, 'directory', None)
+            if directory is not None:
+                directory.allow_tailnet = self.tailnet_var.get()
+                self.record('Same-tailnet auto-allow: ' + ('ON (no approval needed)' if directory.allow_tailnet else 'OFF (explicit approval required)'))
+                if not self.busy:
+                    self.action('Refresh')
+        ttk.Checkbutton(panel, text='Allow same-tailnet devices without approval (block with Deny/Revoke)',
+                        variable=self.tailnet_var, command=toggle_tailnet).pack(anchor='w', pady=(0, 8))
         if hasattr(self, 'routing'):
             self.routing(panel)
         table = tk.Frame(panel)
@@ -149,7 +169,7 @@ class Dashboard:
 
     def run(self):
         try:
-            self.directory = Directory()
+            self.directory = Directory(allow_tailnet=self.tailnet_var.get())
             def authorize(ip, role):
                 if not self.stop.is_set():
                     return self.directory.authorize(ip, role)
@@ -175,7 +195,7 @@ class Dashboard:
                 state = row[2 if self.role.get() == 'host' else 3]
                 enabled |= (name == 'Approve' and row[1] and state != 'Approved'
                             or name == 'Deny' and state != 'Denied'
-                            or name == 'Revoke' and state in ('Approved','Changed'))
+                            or name == 'Revoke' and state in ('Approved','Changed','Tailnet'))
             button.configure(state='normal' if enabled and not self.busy else 'disabled')
 
     def action(self, action):

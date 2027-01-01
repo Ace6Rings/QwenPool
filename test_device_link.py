@@ -25,6 +25,39 @@ class SessionTest(unittest.TestCase):
             db.return_value.trusted.return_value = False
             self.assertFalse(link.pinned('host',own,peer,True))
 
+    def test_tailnet_auto_allow_and_deny(self):
+        own = dict(id='a', ip='100.64.0.1', tail='team', user='1', name='Ace')
+        peer = dict(id='b', ip='100.64.0.2', tail='team', user='2', name='PeerPC')
+        other_tail = dict(peer, tail='other-team')
+        with patch('identity.snapshot', return_value=(own, [peer])), patch('identity.Store') as db:
+            db.return_value.denied.return_value = False
+            db.return_value.trusted.return_value = False
+            # Same-tailnet peer allowed automatically without manual approval.
+            self.assertTrue(link.pinned('user', own, peer, False, allow_tailnet=True))
+            # Replaced ID or wrong tailnet still blocked.
+            self.assertFalse(link.pinned('user', own, dict(peer, id='replaced'), False, allow_tailnet=True))
+            self.assertFalse(link.pinned('user', own, other_tail, False, allow_tailnet=True))
+            # Explicit deny still blocks even with allow_tailnet=True.
+            db.return_value.denied.return_value = True
+            self.assertFalse(link.pinned('user', own, peer, False, allow_tailnet=True))
+        import hub_ui
+        with patch('identity.snapshot', return_value=(own, [peer])), patch('identity.Store') as db:
+            db.return_value.denied.return_value = False
+            db.return_value.trusted.return_value = False
+            directory = hub_ui.Directory()
+            self.assertEqual(directory.authorize('100.64.0.2', 'user'), 'b')
+            self.assertEqual(directory.authorize('100.64.0.2', 'host'), 'b')
+            self.assertEqual(directory.display_name('100.64.0.2', 'host'), 'PeerPC')
+            # Explicit deny blocks.
+            db.return_value.denied.return_value = True
+            self.assertIsNone(directory.authorize('100.64.0.2', 'user'))
+            # Strict mode toggle requires explicit approval again.
+            db.return_value.denied.return_value = False
+            directory.allow_tailnet = False
+            self.assertIsNone(directory.authorize('100.64.0.2', 'user'))
+            db.return_value.trusted.return_value = True
+            self.assertEqual(directory.authorize('100.64.0.2', 'user'), 'b')
+
     @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
     @patch.object(wire, 'WIRE', 0)
     def test_review_and_revoke(self):

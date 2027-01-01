@@ -153,7 +153,7 @@ class Devices:
         self.block.pack(side='left', padx=5)
         self.forget = self.button(row, 'Revoke', lambda: self.decide('revoke'), PALE, ALERT)
         self.forget.pack(side='right')
-        tk.Label(left, text='Select only your coordinator (not another caller PC). Verify its Device ID with your admin.',
+        tk.Label(left, text='Same-tailnet devices can connect directly without manual approval. Use Deny or Revoke to block a device.',
                  bg=WHITE, fg=MUTED, justify='left', wraplength=int(265 * self.scale),
                  font=('Segoe UI', 9)).pack(anchor='w', pady=(10, 5))
         links = tk.Frame(left, bg=WHITE)
@@ -251,7 +251,7 @@ class Devices:
             return
         item = next(iter(self.tree.selection()), None)
         _, online, saved, denied = self.devices.get(item, (None, False, False, False))
-        step1_done = bool(online and saved and not denied)
+        step1_done = bool(online and not denied)
         step2_done = bool(self.connected and self.bridge and not self.bridge.closed)
         states = [
             ('done' if step1_done else 'active'),
@@ -424,7 +424,7 @@ class Devices:
             self.send_btn.pack(side='right')
             self.input.pack(side='left', fill='x', expand=True, padx=(0, 8), ipady=4)
             self.sync_host_picker()
-            self.display('Getting started', '1. Select your coordinator on the left.\n2. Verify its Device ID, then click Approve & remember.\n3. Click Connect to chat on one or more hosts, or generate API keys for a 3rd-party app.\n\nBoth coordinator and selected host can read your prompts.', True)
+            self.display('Getting started', '1. Select your coordinator on the left (same-tailnet devices need no approval).\n2. Click Connect to chat on one or more hosts, or generate API keys for a 3rd-party app.\n\nUse Deny/Revoke anytime to block a device. Both coordinator and selected host can read your prompts.', True)
         self.input_access()
         self.selected()
         def work():
@@ -454,14 +454,19 @@ class Devices:
                 for peer, online in sorted(rows, key=lambda r: (not r[1], r[0]['name'])):
                     item = self.tree.insert('', 'end', text=peer['name'])
                     self.update_row(item, peer, online)
+                ready_peers = [k for k, (_, online, saved, denied) in self.devices.items()
+                               if online and not denied]
                 trusted = [k for k, (_, online, saved, denied) in self.devices.items()
                            if online and saved and not denied]
                 if len(trusted) == 1:
                     self.tree.selection_set(trusted[0])
                     self.tree.see(trusted[0])
+                elif len(ready_peers) == 1:
+                    self.tree.selection_set(ready_peers[0])
+                    self.tree.see(ready_peers[0])
                 elif len(peers) == 1:
                     self.tree.selection_set(self.tree.get_children()[0])
-                self.status.set('Saved coordinator selected. Click Connect to continue.' if len(trusted) == 1
+                self.status.set('Coordinator selected. Click Connect to continue.' if (len(trusted) == 1 or len(ready_peers) == 1)
                                 else 'Select your coordinator.' if peers
                                 else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
             except Exception as exc:
@@ -472,13 +477,13 @@ class Devices:
     def update_row(self, item, peer, online):
         denied = self.store.denied(self.own, peer, self.role.get())
         saved = not denied and self.store.trusted(self.own, peer, self.role.get())
-        label = 'Approved' if saved else 'New'
+        label = 'Approved' if saved else 'Tailnet'
         if denied:
             label = next((state.title() for d, state in self.store.decisions(self.own, self.role.get())
                           if d['id'] == peer['id']), 'Denied')
         if not online:
             label = 'Offline' if not saved else 'Saved (off)'
-        tag = 'off' if not online else ('saved' if saved else 'new')
+        tag = 'off' if not online else ('saved' if not denied else 'new')
         self.tree.item(item, values=(label,), tags=(tag,))
         self.devices[item] = peer, online, saved, denied
 
@@ -493,8 +498,8 @@ class Devices:
         self.enabled(self.approve, online and not saved and not running)
         self.enabled(self.block, online and not denied and not running)
         self.enabled(self.end, running and not self.stop.is_set())
-        self.enabled(self.forget, saved and (not running or not self.stop.is_set()))
-        self.enabled(self.launch, online and saved and not running and not self.scanning)
+        self.enabled(self.forget, (saved or (online and not denied)) and (not running or not self.stop.is_set()))
+        self.enabled(self.launch, online and not denied and not running and not self.scanning)
         for control in [self.refresh, self.model, *self.roles]:
             self.enabled(control, not running and not self.scanning)
         self.update_steps()
@@ -507,13 +512,10 @@ class Devices:
                                  'Wait until the coordinator is running and online on Tailscale, then click Refresh.', True)
                 elif denied:
                     self.display(peer['name'] + ' is denied',
-                                 'Click Approve & remember if you want to trust this coordinator again.', True)
-                elif not saved:
-                    self.display('Step 1: Verify ' + peer['name'],
-                                 f"Address: {peer['ip']}\nDevice ID: {peer['id']}\n\nConfirm this is your coordinator with the admin, then click Approve & remember.", True)
+                                 'Click Approve & remember if you want to allow this coordinator again.', True)
                 else:
-                    self.display('Step 2: Ready to connect',
-                                 f"{peer['name']} is approved.\nClick Connect to load available hosts and open chat or generate API keys.", True)
+                    self.display('Ready to connect to ' + peer['name'],
+                                 f"Address: {peer['ip']}\nDevice ID: {peer['id']}\n\nSame-tailnet devices do not require manual approval.\nClick Connect to load available hosts, chat, or generate API keys.", True)
 
     def decide(self, action):
         key = self.tree.selection()[0]
@@ -549,7 +551,7 @@ class Devices:
             return
         key = self.tree.selection()[0]
         peer, online, saved, denied = self.devices[key]
-        if not online or not saved or denied:
+        if not online or denied:
             return
         role = self.role.get()
         real = role == 'host' and self.real.get()
@@ -569,7 +571,7 @@ class Devices:
         self.display(peer['name'], 'Complete setup in the terminal.' if real else 'Connecting and loading available hosts...', True)
         self.status.set('Starting session...')
         self.thread = threading.Thread(target=device_link.start, daemon=True,
-            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers))
+            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers, True))
         self.selected()
         self.thread.start()
 

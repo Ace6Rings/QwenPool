@@ -19,11 +19,15 @@ def matches(old, current):
     return all(old.get(k) and old[k] == current.get(k) for k in FIELDS)
 
 
-def pinned(role, own, peer, remembered):
+def pinned(role, own, peer, remembered, allow_tailnet=False):
     current, peers = identity.snapshot()
-    return (matches(own, current) and own['tail'] == peer['tail']
-            and any(matches(peer, node) for node in peers)
-            and remembered is True and identity.Store().trusted(own, peer, role))
+    if not (matches(own, current) and own['tail'] == peer['tail']
+            and any(matches(peer, node) for node in peers)):
+        return False
+    store = identity.Store()
+    if allow_tailnet:
+        return not store.denied(own, peer, role)
+    return remembered is True and store.trusted(own, peer, role)
 
 
 def host_loop(worker, valid, emit, stop, answers):
@@ -155,7 +159,7 @@ def caller_loop(own, peer, valid, emit, stop, answers):
         bridge.close()
 
 
-def start(role, own, peer, real, remembered, events, stop, answers):
+def start(role, own, peer, real, remembered, events, stop, answers, allow_tailnet=True):
     def emit(kind, text):
         events.put((kind, text))
 
@@ -163,12 +167,12 @@ def start(role, own, peer, real, remembered, events, stop, answers):
         if stop.is_set():
             return False
         try:
-            if pinned(role, own, peer, remembered):
+            if pinned(role, own, peer, remembered, allow_tailnet=allow_tailnet):
                 return not stop.is_set()
         except Exception:
             pass
         if not stop.is_set():
-            emit('error', 'Device offline, changed or revoked. Refresh and verify both devices.')
+            emit('error', 'Device offline, changed or denied. Refresh and verify both devices.')
         stop.set()
         return False
 

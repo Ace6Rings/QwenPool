@@ -36,14 +36,14 @@ def coordinator():
                    lambda msg: print(clean(msg), flush=True),
                    describe=directory.display_name) as port:
         print(f'Coordinator on {describe(directory.own)}  TCP {port}')
-        print('Verify the device ID with its owner before approving a role.')
+        print('Same-tailnet devices connect automatically unless denied or revoked. Coordinator console stays local and secured.')
         while True:
             rows = directory.rows()
             for n, (peer, online, host, caller) in enumerate(rows, 1):
                 print(f"{n}. {describe(peer)}  {'online' if online else 'offline'}  Host {host}  Caller {caller}")
             if not rows:
                 print('No devices visible. Check Tailscale approvals and TCP 18766 access.')
-            print('Examples: approve host 1, approve caller 2, deny host 1, revoke caller 2')
+            print('Examples: deny host 1, revoke caller 2, approve host 1')
             command = input('Enter to refresh, q to stop > ').strip().lower().split()
             if command in (['q'], ['/exit']):
                 return
@@ -77,7 +77,7 @@ def _print_hosts(bridge):
 def session(role, own, peer, real):
     events, answers, stop = queue.Queue(), queue.Queue(), threading.Event()
     worker = threading.Thread(target=device_link.start, daemon=True,
-                              args=(role, own, peer, real, True, events, stop, answers))
+                              args=(role, own, peer, real, True, events, stop, answers, True))
     # During dedicated model setup the worker owns stdin for its private key prompt.
     worker.start()
     failed = False
@@ -230,13 +230,13 @@ def client(role):
         saved = {p['id']: (p, status) for p, status in store.decisions(own, role)}
         rows = list(peers) + [p for p, _ in saved.values() if p['id'] not in online]
         for n, peer in enumerate(rows, 1):
-            status = saved.get(peer['id'], (None, 'new'))[1]
+            status = saved.get(peer['id'], (None, 'tailnet' if peer['id'] in online else 'new'))[1]
             if status == 'approved' and not store.trusted(own, peer, role):
                 status = 'changed'
             print(f"{n}. {describe(peer)}  {status}  {'online' if peer['id'] in online else 'offline'}")
         if not rows:
-            print('No devices visible. Join the same tailnet and ask the admin to approve this PC.')
-        print('Select only the coordinator. Verify its ID with your admin.')
+            print('No devices visible. Join the same tailnet and check connectivity.')
+        print('Same-tailnet devices connect directly unless denied/revoked.')
         cmd = input('Number to connect, deny N, revoke N, Enter to refresh, q to quit > ').lower().split()
         if cmd in (['q'], ['/exit']):
             return 0
@@ -256,7 +256,8 @@ def client(role):
         if peer['id'] not in online:
             print('Coordinator offline. Refresh after it connects.')
             continue
-        if not store.trusted(own, peer, role):
+        if store.denied(own, peer, role):
+            print('This coordinator is denied/revoked on this PC. Confirm to re-allow.')
             if not confirm(f'Approve and remember coordinator {describe(peer)} for {role} sessions?'):
                 continue
             current, live = identity.snapshot()

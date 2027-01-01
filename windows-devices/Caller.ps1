@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory=$true)][ValidateSet('User','Check')] [string]$Role
 )
 $ErrorActionPreference = 'Stop'
-$expected = 'eef8c58777b0b516ec3d88ef559f96bb348b21c858a0ffbd5f25e4bd05ff016c'
+$expected = 'f020974f7ce00a7a79d5491b95aea2cf0c1cac3bc9991f73c470d441d7992019'
 $archive = Join-Path $PSScriptRoot 'QwenPool-Coordinator.zip'
 function Find-PoolPython {
     foreach ($name in 'py.exe','python.exe') {

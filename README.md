@@ -18,7 +18,11 @@ Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (`1
 * **Supported API:** `GET /v1/models`, `GET /v1/models/<id>`, and `POST /v1/chat/completions` with Bearer authentication. Text only (accepts plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (with optional `stream_options.include_usage`) followed by `data: [DONE]`. System and developer messages become labeled user text. `response_format: null` and `{"type": "text"}` are accepted. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.
 
 Admin setup
-Allow TCP 18766 to the coordinator only over Tailscale. Verify device identities before granting Host or Caller separately. Refresh to see new peers. Revoke removes future access. Both the coordinator and serving host can read prompts. Only use trusted machines.
+Allow TCP 18766 to the coordinator only over Tailscale. **Devices already on the same tailnet can connect automatically without manual approval** (the coordinator console itself stays local and secured). Use **Deny** or **Revoke** anytime to block a specific device, or untick **Allow same-tailnet devices without approval** on the coordinator to switch back to explicit-approval mode. Both the coordinator and serving host can read prompts. Only use trusted machines.
+
+## One-file setup launcher
+
+Run **`bash QwenPool-Setup.sh`** (Linux, macOS, or Windows Git Bash) or double-click **`QwenPool-Setup.cmd`** (Windows) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, environment/firewall checks, and full local self-verification (`bash QwenPool-Setup.sh verify`).
 
 Choose ONE coordinator mode
 * Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.

@@ -7,7 +7,7 @@ import hashlib, io, sys, tarfile, zipfile, gzip
 root = Path(__file__).resolve().parent
 source, target = map(Path, sys.argv[1:])
 digest = lambda data: hashlib.sha256(data).hexdigest()
-if digest(source.read_bytes()) != 'eef8c58777b0b516ec3d88ef559f96bb348b21c858a0ffbd5f25e4bd05ff016c':
+if digest(source.read_bytes()) != 'f020974f7ce00a7a79d5491b95aea2cf0c1cac3bc9991f73c470d441d7992019':
     raise SystemExit('Choose the original QwenPool-Coordinator.zip from the final prototype release.')
 files = {}
 with zipfile.ZipFile(source) as z:

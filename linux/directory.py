@@ -11,11 +11,19 @@ ROLES = {'host': 'Host', 'user': 'Caller'}
 
 class Directory:
     """Cache only live identities briefly. Check the on-disk decision for every operation."""
-    def __init__(self):
+    def __init__(self, allow_tailnet=True):
         self.own, self.peers = identity.snapshot()
         self.store = identity.Store()
+        self.allow_tailnet = allow_tailnet
         self.lock = threading.Lock()
         self.until = 0
+
+    def _allowed(self, peer, role):
+        if self.store.denied(self.own, peer, 'hub-' + role):
+            return False
+        if self.allow_tailnet:
+            return True
+        return self.store.trusted(self.own, peer, 'hub-' + role)
 
     def online(self, fresh=False):
         with self.lock:
@@ -34,7 +42,7 @@ class Directory:
         try:
             for peer in self.online():
                 if (peer['ip'] == ip and peer['tail'] == self.own['tail']
-                        and self.store.trusted(self.own, peer, 'hub-' + role)):
+                        and self._allowed(peer, role)):
                     return peer['id']
         except Exception:
             return None
@@ -46,7 +54,7 @@ class Directory:
         try:
             for peer in self.online():
                 if (peer['ip'] == ip and peer['tail'] == self.own['tail']
-                        and self.store.trusted(self.own, peer, 'hub-' + role)):
+                        and self._allowed(peer, role)):
                     return peer.get('name')
         except Exception:
             return None
@@ -63,7 +71,9 @@ class Directory:
                 if state == 'approved' and key in online and not device_link.matches(peer, online[key]):
                     state = 'changed'
                 states[key, role] = state.title()
-        return [(peer, key in online, *(states.get((key, role), 'New') for role in ROLES))
+        default_online = 'Tailnet' if self.allow_tailnet else 'New'
+        return [(peer, key in online,
+                 *(states.get((key, role), default_online if key in online else 'New') for role in ROLES))
                 for key, peer in sorted(devices.items(), key=lambda item: item[1]['name'].lower())]
 
     def change(self, peer, role, action):
