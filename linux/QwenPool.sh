@@ -5,7 +5,7 @@
 set -euo pipefail
 umask 077
 version=v0.1.6-rc2.prototype.final
-hash=a3f19861e016e50707e557f54f68f477d2d9cdef88448f07f590e1ce8f8d18ab
+hash=96cb255a07d38ad3a22459c986c4bc883de10bdf2d6bbbc387f2ca3e7fdaa7ad
 url="https://github.com/Ace6Rings/QwenPool/releases/download/$version/QwenPool-Linux.tar.gz"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/qwenpool"
 [[ "$cache" == /* ]] || { echo 'Set an absolute XDG_CACHE_HOME.' >&2; exit 1; }

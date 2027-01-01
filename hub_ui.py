@@ -49,6 +49,18 @@ class Directory:
             return None
         return None
 
+    def display_name(self, ip, role):
+        if role not in ROLES:
+            return None
+        try:
+            for peer in self.online():
+                if (peer['ip'] == ip and peer['tail'] == self.own['tail']
+                        and self.store.trusted(self.own, peer, 'hub-' + role)):
+                    return peer.get('name')
+        except Exception:
+            return None
+        return None
+
     def rows(self):
         online = {p['id']: p for p in self.online(True)}
         devices = dict(online)
@@ -144,7 +156,7 @@ class Dashboard:
             def notify(message):
                 if self.events.qsize() < 200:
                     self.events.put(('log', message))
-            with hub.serve(self.directory.own, authorize, notify) as port:
+            with hub.serve(self.directory.own, authorize, notify, describe=self.directory.display_name) as port:
                 own = self.directory.own
                 self.events.put(('ready', f"Listening   /   {own['name']}   /   {own['ip']}:{port}"))
                 self.stop.wait()

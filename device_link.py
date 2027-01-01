@@ -4,6 +4,7 @@
 import json
 import queue
 import threading
+import time
 
 import device_wire
 import identity
@@ -52,41 +53,104 @@ def host_loop(worker, valid, emit, stop, answers):
 
 def caller_loop(own, peer, valid, emit, stop, answers):
     import caller_api
-    routes = caller_api.discover(own, peer, valid, stop)
-    names = list(routes)
+    routes, info = caller_api.discover_catalog(own, peer, valid, stop)
+    state_lock = threading.Lock()
     histories = {n: [] for n in routes}
+    busy_hosts = set()
 
     def complete(name, messages):
-        model, session = routes[name]
+        with state_lock:
+            target = routes.get(name)
+        if not target:
+            raise RuntimeError('Host offline. Refresh hosts.')
+        model, session = target
         return device_wire.complete(own, peer, valid, model, messages, session, stop)
 
-    bridge = caller_api.Bridge(routes, complete, stop)
+    bridge = caller_api.Bridge(routes, complete, stop, info=info)
+
+    def dispatch_one(name, prompt):
+        if not isinstance(prompt, str) or not prompt.strip():
+            return
+        if prompt.strip() == '/new':
+            with state_lock:
+                if name in histories:
+                    histories[name].clear()
+            emit('host_cleared', name)
+            return
+        with state_lock:
+            if name not in routes:
+                emit('host_reply', (name, None, 0.0, 'Host offline. Refresh hosts.'))
+                return
+            if name in busy_hosts:
+                emit('host_reply', (name, None, 0.0, 'Host is busy with another request.'))
+                return
+            busy_hosts.add(name)
+            messages = histories.setdefault(name, []) + [dict(role='user', content=prompt)]
+        emit('host_busy', (name, True))
+        started = time.monotonic()
+        try:
+            reply = complete(name, messages)
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            if not stop.is_set():
+                emit('host_reply', (name, None, elapsed, str(exc)))
+        else:
+            elapsed = time.monotonic() - started
+            with state_lock:
+                histories[name] = messages + [dict(role='assistant', content=reply)]
+            if not stop.is_set():
+                emit('host_reply', (name, reply, elapsed, None))
+        finally:
+            with state_lock:
+                busy_hosts.discard(name)
+            if not stop.is_set():
+                emit('host_busy', (name, False))
+
+    def refresh_catalog():
+        try:
+            new_routes, new_info = caller_api.discover_catalog(own, peer, valid, stop)
+        except Exception as exc:
+            if not stop.is_set():
+                emit('catalog_error', str(exc))
+            return
+        with state_lock:
+            routes.clear()
+            routes.update(new_routes)
+            for name in routes:
+                histories.setdefault(name, [])
+        added, removed = bridge.update_catalog(new_routes, new_info)
+        if not stop.is_set():
+            emit('catalog', (added, removed))
+
     try:
         emit('bridge', bridge)
-        emit('ready', 'Choose a host for chat or use API keys for a local app. Reconnect to refresh hosts.')
+        count = len(routes)
+        emit('ready', f"{count} host{'s' if count != 1 else ''} ready. Chat below, send to all hosts, or click API keys for a 3rd-party app.")
         while not stop.is_set():
             try:
                 answer = answers.get(timeout=.2)
             except queue.Empty:
                 continue
-            name, prompt = answer if isinstance(answer, tuple) else (names[0], answer)
-            if not isinstance(prompt, str) or not prompt.strip() or name not in routes:
-                continue
             if not valid() or stop.is_set():
                 return
-            history = histories[name]
-            if prompt.strip() == '/new':
-                history.clear()
-                emit('reply', 'Conversation cleared.')
+            if isinstance(answer, tuple) and len(answer) == 2 and answer[0] == 'refresh':
+                threading.Thread(target=refresh_catalog, daemon=True).start()
                 continue
-            messages = history + [dict(role='user', content=prompt)]
-            try:
-                reply = complete(name, messages)
-            except RuntimeError as exc:
-                emit('reply', 'Request failed. ' + str(exc))
+            if isinstance(answer, tuple) and len(answer) == 3 and answer[0] == 'broadcast':
+                _, targets, prompt = answer
+                for target in targets:
+                    threading.Thread(target=dispatch_one, args=(target, prompt), daemon=True).start()
                 continue
-            histories[name] = messages + [dict(role='assistant', content=reply)]
-            emit('reply', reply)
+            if isinstance(answer, tuple) and len(answer) == 3 and answer[0] == 'send':
+                _, name, prompt = answer
+            elif isinstance(answer, tuple) and len(answer) == 2:
+                name, prompt = answer
+            else:
+                with state_lock:
+                    name = next(iter(routes), None)
+                prompt = answer
+            if name:
+                threading.Thread(target=dispatch_one, args=(name, prompt), daemon=True).start()
     finally:
         bridge.close()
 

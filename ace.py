@@ -139,8 +139,10 @@ class Ace(hub_ui.Dashboard):
                         wire._send(sock,res,pool.MAX_RESULT)
                 def attach(broker):
                     broker.local_session = sid
+                    broker.local_name = own.get('name')
+                    broker.local_busy = busy
                     self.broker = broker
-                with hub.serve(own,self.directory.authorize,log,local_handler=handle,on_start=attach) as port:
+                with hub.serve(own,self.directory.authorize,log,local_handler=handle,on_start=attach,describe=self.directory.display_name) as port:
                     self.events.put(('ready',f"QwenPool coordinator   /   {own['name']}   /   {own['ip']}:{port}"))
                     log('Ready for approved callers. Local model port is private.')
                     last=None

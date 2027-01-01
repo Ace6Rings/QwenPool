@@ -10,15 +10,12 @@ Joining an existing pool
 
 ## Multiple hosts and API keys
 
-Upgrade the coordinator first. Connect as a caller and pick a host in Host / model. The coordinator model is coordinator/local-model. Remote hosts have distinct IDs such as host-0123456789ab/demo. The admin can match them to devices in Activity. Up to eight remote hosts can register. Each host processes one request at a time. Chats have separate histories. Reconnect to rediscover hosts after registration or changes.
+Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (`1. Select coordinator` → `2. Connect` → `3. Chat & API keys`).
 
-For an OpenAI-compatible local app, connect first and choose API keys > Generate API key. Copy the key once. Keep QwenPool connected. Set the provider to OpenAI-compatible chat, paste the key, use http://127.0.0.1:18767/v1 as the base URL and copy a model ID from the window. Select a different model ID in each concurrent request to use different hosts. Requests never fail over to another machine.
-
-Keys grant access to every listed host for this caller session. Select an ID and Revoke selected to disable a key. Disconnect invalidates all keys. Revocation cannot recall work already sent. Use only trusted local tools. The coordinator and selected host can read prompts. No caller API key is forwarded.
-
-Linux terminal callers can use /hosts, /use 2, /key, /keys and /revoke ID. The key appears once in terminal output. Avoid recording the terminal.
-
-Supported endpoints are GET /v1/models and POST /v1/chat/completions with Bearer authentication. Text only. Streaming clients receive one buffered response followed by DONE. System and developer messages are passed as labeled user text. The host controls sampling and output limits. Disable tools, images, structured output and Responses API mode.
+* **Multiple hosts:** Pick a host from the **Host** dropdown to view its separate conversation history, or tick **All hosts** to send one prompt to every connected host in parallel with per-host elapsed times. Click **Refresh hosts** at any time to discover newly registered hosts or update Ready/Busy status **without disconnecting or revoking your API keys**. Friendly host names appear alongside model IDs (`coordinator/local-model`, `host-0123456789ab/demo`) without exposing host IP addresses. Up to eight remote hosts can register. Each host processes one request at a time. Requests never fail over to another machine.
+* **API keys for 3rd-party harnesses:** Click **API keys**, optionally name the key (e.g. `OpenCode`, `Continue`), choose **All session hosts** or restrict to **Only selected hosts**, and click **Generate API key**. Copy the key once and keep QwenPool connected. Use **`http://127.0.0.1:18767/v1`** as the OpenAI-compatible base URL and copy a Model ID (or use the built-in **Copy cURL**, **Copy OpenCode JSON**, and **Copy Python** snippet buttons). The dialog tracks active keys, usage counts, and live server status. Use **Revoke selected** or **Revoke all** to disable keys immediately; disconnecting invalidates all keys. Keys never leave your PC.
+* **Linux terminal commands:** `/hosts`, `/use N`, `/all PROMPT`, `/refresh`, `/api`, `/key [NAME]`, `/keys`, `/revoke ID`, `/revoke-all`, `/new`, `/exit`. Avoid recording the terminal when printing a new key.
+* **Supported API:** `GET /v1/models`, `GET /v1/models/<id>`, and `POST /v1/chat/completions` with Bearer authentication. Text only (accepts plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (with optional `stream_options.include_usage`) followed by `data: [DONE]`. System and developer messages become labeled user text. `response_format: null` and `{"type": "text"}` are accepted. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.
 
 Admin setup
 Allow TCP 18766 to the coordinator only over Tailscale. Verify device identities before granting Host or Caller separately. Refresh to see new peers. Revoke removes future access. Both the coordinator and serving host can read prompts. Only use trusted machines.

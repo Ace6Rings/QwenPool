@@ -25,14 +25,16 @@ def confirm(message):
 
 def choose(rows, number):
     if number.isascii() and number.isdecimal() and len(number) <= 6 and 1 <= int(number) <= len(rows):
-        return rows[int(number)-1]
+        return rows[int(number) - 1]
     print('Choose a device number from the list.')
 
 
 def coordinator():
     from directory import Directory
     directory = Directory()
-    with hub.serve(directory.own, directory.authorize, lambda msg: print(clean(msg), flush=True)) as port:
+    with hub.serve(directory.own, directory.authorize,
+                   lambda msg: print(clean(msg), flush=True),
+                   describe=directory.display_name) as port:
         print(f'Coordinator on {describe(directory.own)}  TCP {port}')
         print('Verify the device ID with its owner before approving a role.')
         while True:
@@ -62,6 +64,16 @@ def coordinator():
                 directory.change(row[0], 'user' if role == 'caller' else role, action.title())
 
 
+def _print_hosts(bridge):
+    routes, info = bridge.routes_snapshot()
+    names = list(routes)
+    for idx, mid in enumerate(names, 1):
+        meta = info.get(mid, {})
+        state = 'busy' if meta.get('busy') else 'ready'
+        print(f"  {idx}. {clean(meta.get('name', mid))}  ({mid})  [{state}]")
+    return names
+
+
 def session(role, own, peer, real):
     events, answers, stop = queue.Queue(), queue.Queue(), threading.Event()
     worker = threading.Thread(target=device_link.start, daemon=True,
@@ -70,6 +82,82 @@ def session(role, own, peer, real):
     worker.start()
     failed = False
     bridge = None
+    names = []
+    selected = None
+    pending_replies = 0
+
+    def prompt_user():
+        nonlocal selected, pending_replies, names
+        while not stop.is_set():
+            prompt = input((selected + ' > ') if bridge and selected else 'You > ').strip()
+            if prompt == '/exit':
+                return False
+            if not prompt:
+                continue
+            if bridge:
+                if prompt == '/hosts':
+                    names = _print_hosts(bridge)
+                    continue
+                if prompt == '/refresh':
+                    answers.put(('refresh', None))
+                    print('Refreshing hosts (API keys remain valid)...')
+                    return True
+                if prompt.startswith('/use '):
+                    arg = prompt[5:].strip()
+                    if arg.isascii() and arg.isdecimal() and 1 <= int(arg) <= len(names):
+                        selected = names[int(arg) - 1]
+                        print('Selected', selected)
+                    else:
+                        print('Choose a number from /hosts.')
+                    continue
+                if prompt.startswith('/all '):
+                    text = prompt[5:].strip()
+                    if text and names:
+                        pending_replies = len(names)
+                        answers.put(('broadcast', list(names), text))
+                        return True
+                    print('Usage: /all your prompt')
+                    continue
+                if prompt == '/api':
+                    state = 'running' if bridge.is_running() else 'starts on /key'
+                    print(f'Base URL: {bridge.url}  ({state})')
+                    names = _print_hosts(bridge)
+                    model = selected or (names[0] if names else 'coordinator/local-model')
+                    print(f'curl {bridge.url}/chat/completions -H "Authorization: Bearer <KEY>" -H "Content-Type: application/json" -d \'{{"model":"{model}","messages":[{{"role":"user","content":"Hi"}}]}}\'')
+                    continue
+                if prompt == '/key' or prompt.startswith('/key '):
+                    label_name = prompt[4:].strip()
+                    try:
+                        label, key = bridge.issue(name=label_name)
+                        print(f'Local API ({bridge.url}) for all session hosts until disconnect.')
+                        print(f'Key ID: {label}')
+                        print('Copy once:', key)
+                        del key
+                    except (OSError, RuntimeError) as exc:
+                        print(clean(exc))
+                    continue
+                if prompt == '/keys':
+                    rows = bridge.list_keys()
+                    if not rows:
+                        print('No active API keys.')
+                    for item in rows:
+                        access = 'all' if item['allowed'] is None else ','.join(item['allowed'])
+                        print(f"  {item['id']}  {clean(item['name'])}  hosts={access}  uses={item['requests']}")
+                    continue
+                if prompt == '/revoke-all':
+                    print(f'Revoked {bridge.revoke_all()} key(s).')
+                    continue
+                if prompt.startswith('/revoke '):
+                    bridge.revoke(prompt[8:].strip())
+                    print('Key revoked.')
+                    continue
+                pending_replies = 1
+                answers.put((selected, prompt))
+                return True
+            answers.put(prompt)
+            return True
+        return False
+
     try:
         while True:
             try:
@@ -87,7 +175,33 @@ def session(role, own, peer, real):
                 if kind == 'bridge':
                     bridge = text
                     names = list(bridge.routes)
-                    selected = names[0]
+                    selected = names[0] if names else None
+                elif kind == 'catalog':
+                    added, removed = text
+                    names = _print_hosts(bridge)
+                    if selected not in names:
+                        selected = names[0] if names else None
+                    print(f'Refreshed (+{len(added)} / -{len(removed)}). Active API keys remain valid.')
+                    if not prompt_user():
+                        return 0
+                elif kind == 'catalog_error':
+                    print('Refresh failed:', clean(text))
+                    if not prompt_user():
+                        return 0
+                elif kind == 'host_cleared':
+                    print('Conversation cleared for', clean(text))
+                    if not prompt_user():
+                        return 0
+                elif kind == 'host_reply':
+                    host_id, reply, elapsed, err = text
+                    if err:
+                        print(f'[{clean(host_id)} {elapsed:.1f}s ERROR] {clean(err)}')
+                    else:
+                        print(f'[{clean(host_id)} {elapsed:.1f}s] {clean(reply)}')
+                    pending_replies = max(0, pending_replies - 1)
+                    if pending_replies == 0:
+                        if not prompt_user():
+                            return 0
                 elif kind == 'review' and role == 'host':
                     print('\nReview this entire request before running it.')
                     print(clean(text))
@@ -95,42 +209,11 @@ def session(role, own, peer, real):
                 elif kind in ('ready', 'reply') and role == 'user':
                     print(('Assistant > ' if kind == 'reply' else '') + clean(text))
                     if kind == 'ready':
-                        print('/hosts | /use NUMBER | /key | /keys | /revoke ID | /new | /exit')
+                        print('/hosts | /use N | /all PROMPT | /refresh | /api | /key [NAME] | /keys | /revoke ID | /revoke-all | /new | /exit')
                         if bridge:
-                            print(*enumerate(names,1))
-                    while not stop.is_set():
-                        prompt = input((selected+' > ') if bridge else 'You > ').strip()
-                        if prompt == '/exit':
-                            return 0
-                        if prompt:
-                            if bridge:
-                                if prompt == '/hosts':
-                                    print(*enumerate(names,1))
-                                    continue
-                                if prompt.startswith('/use '):
-                                    if prompt[5:] in [str(i+1) for i in range(len(names))]:
-                                        selected=names[int(prompt[5:])-1]
-                                        print('Selected',selected)
-                                    else:
-                                        print('Choose a number from /hosts.')
-                                    continue
-                                if prompt == '/key':
-                                    try:
-                                        label,key=bridge.issue()
-                                        print('Local API for all listed hosts until disconnect:',bridge.url)
-                                        print('Copy once:',key)
-                                        del key
-                                    except (OSError, RuntimeError) as exc:
-                                        print(str(exc))
-                                    continue
-                                if prompt == '/keys':
-                                    print(list(bridge.keys))
-                                    continue
-                                if prompt.startswith('/revoke '):
-                                    bridge.revoke(prompt[8:])
-                                    continue
-                            answers.put((selected,prompt) if bridge else prompt)
-                            break
+                            names = _print_hosts(bridge)
+                    if not prompt_user():
+                        return 0
                 elif kind == 'status' and not (real and text.startswith('Enter the dedicated model')):
                     print(clean(text), flush=True)
     finally:

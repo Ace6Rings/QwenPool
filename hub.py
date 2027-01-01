@@ -29,14 +29,32 @@ class _Host:
 
 
 class _Coordinator:
-    def __init__(self, authorize, notify):
+    def __init__(self, authorize, notify, describe=None):
         self.authorize = authorize
         self.notify = notify
+        self.describe = describe
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.host = None
         self.hosts = {}
         self.local_session = None
+        self.local_name = None
+        self.local_busy = None
+
+    @staticmethod
+    def _clean_name(value, fallback):
+        if not isinstance(value, str):
+            return fallback
+        cleaned = ''.join(c for c in value if c.isprintable() and c not in '\r\n\t').strip()
+        return cleaned[:48] or fallback
+
+    def peer_name(self, ip, role, fallback):
+        if self.describe is not None:
+            try:
+                return self._clean_name(self.describe(ip, role), fallback)
+            except Exception:
+                pass
+        return fallback
 
     def identity(self, ip, role):
         if not self.stop.is_set():
@@ -151,14 +169,22 @@ class _Coordinator:
             if not node:
                 return
             rows = []
+            info = {}
             if self.local_session:
                 rows.append(['coordinator','qwenpool/local-model',self.local_session])
+                local_name = self._clean_name(self.local_name, 'Coordinator')
+                local_busy = bool(self.local_busy is not None and self.local_busy.locked())
+                info['coordinator'] = {'name': local_name, 'busy': local_busy}
             for h in hosts:
                 if h.node != node and h.ip != ip and self.current(h):
                     label = 'host-' + hashlib.sha256(h.node.encode()).hexdigest()[:12]
                     rows.append([label,h.model,h.session])
+                    info[label] = {'name': self.peer_name(h.ip, 'host', label), 'busy': h.io.locked()}
             if self.identity(ip,'user') == node:
-                wire._send(sock,{'hosts':rows},8192)
+                payload = {'hosts': rows, 'info': info}
+                if len(pool.as_json(payload)) > 8192:
+                    payload = {'hosts': rows}
+                wire._send(sock, payload, 8192)
             return
         target = next((h for h in hosts if h.session == request.get('session')), None)
         if target:
@@ -190,12 +216,12 @@ class _Coordinator:
 
 
 @contextlib.contextmanager
-def serve(own, authorize, notify, *, local_handler=None, on_start=None):
+def serve(own, authorize, notify, *, local_handler=None, on_start=None, describe=None):
     """Accept only tailnet addresses and only dispatch after live role checks."""
     address = own['ip']
     if ipaddress.IPv4Address(address) not in wire.TAIL:
         raise RuntimeError('Coordinator needs a Tailscale IPv4 address.')
-    hub = _Coordinator(authorize, notify)
+    hub = _Coordinator(authorize, notify, describe=describe)
     if on_start: on_start(hub)
     clients = {}
     guard = threading.Lock()
@@ -221,7 +247,7 @@ def serve(own, authorize, notify, *, local_handler=None, on_start=None):
                 return
             with guard:
                 if (hub.stop.is_set() or ip == address or ipaddress.IPv4Address(ip) not in wire.TAIL
-                        or len(clients) >= 32 or sum(addr == ip for addr, _ in clients.values()) >= 11):
+                        or len(clients) >= 40 or sum(addr == ip for addr, _ in clients.values()) >= 14):
                     client.close()
                     continue
                 thread = threading.Thread(target=worker, args=(client, ip), daemon=True)

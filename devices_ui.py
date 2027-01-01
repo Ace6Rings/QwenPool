@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""Windows device enrollment, peer selection and interactive review."""
+"""Windows device enrollment, peer selection, multi-host chat and local API keys."""
+import json
 import queue
 import threading
 import tkinter as tk
@@ -15,6 +16,48 @@ import identity
 
 NAVY, INK, MUTED = '#14283f', '#193247', '#485e73'
 ACCENT, PALE, WHITE, ALERT = '#006f60', '#eff4f7', '#ffffff', '#aa362e'
+SOFT_ACCENT, BORDER = '#dff0ed', '#d4dee6'
+
+
+def _curl_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
+    body = json.dumps({'model': model_id, 'messages': [{'role': 'user', 'content': 'Hello from QwenPool'}]})
+    return (
+        f'curl {url}/chat/completions \\\n'
+        f'  -H "Authorization: Bearer {api_key}" \\\n'
+        f'  -H "Content-Type: application/json" \\\n'
+        f"  -d '{body}'"
+    )
+
+
+def _opencode_snippet(url, model_ids, api_key='<YOUR_API_KEY>'):
+    models = {m: {'name': f'QwenPool {m}'} for m in model_ids}
+    cfg = {
+        '$schema': 'https://opencode.ai/config.json',
+        'provider': {
+            'qwenpool': {
+                'npm': '@ai-sdk/openai-compatible',
+                'name': 'QwenPool (local)',
+                'options': {
+                    'baseURL': url,
+                    'apiKey': api_key,
+                },
+                'models': models,
+            }
+        },
+    }
+    return json.dumps(cfg, indent=2)
+
+
+def _python_snippet(url, model_id, api_key='<YOUR_API_KEY>'):
+    return (
+        'from openai import OpenAI\n\n'
+        f'client = OpenAI(base_url="{url}", api_key="{api_key}")\n'
+        'resp = client.chat.completions.create(\n'
+        f'    model="{model_id}",\n'
+        '    messages=[{"role": "user", "content": "Hello!"}],\n'
+        ')\n'
+        'print(resp.choices[0].message.content)'
+    )
 
 
 class Devices:
@@ -26,6 +69,7 @@ class Devices:
         win.rowconfigure(2, weight=1)
         self.role = tk.StringVar(value=role)
         self.real = tk.BooleanVar()
+        self.all_hosts = tk.BooleanVar(value=False)
         self.own = self.store = self.stop = self.thread = None
         self.devices, self.active = {}, None
         self.scans = queue.Queue()
@@ -33,6 +77,14 @@ class Devices:
         self.events = queue.Queue()
         self.status = tk.StringVar()
         self.selection = tk.StringVar()
+        self.bridge = self.key_window = None
+        self.route_ids = []
+        self.host_busy = {}
+        self.transcripts = {}
+        self.all_transcript = []
+        self.connected = False
+        self.last_guidance = None
+        self.key_refresh_job = None
         self.scale = max(1, win.winfo_fpixels('1i') / 96)
         self.layout()
         win.protocol('WM_DELETE_WINDOW', self.close)
@@ -77,10 +129,10 @@ class Devices:
         pane = tk.Frame(left, bg=WHITE)
         pane.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(pane, columns=('state',), height=4, selectmode='browse')
-        self.tree.column('#0', width=int(170*self.scale))
-        self.tree.column('state', width=int(90*self.scale))
+        self.tree.column('#0', width=int(175 * self.scale))
+        self.tree.column('state', width=int(95 * self.scale))
         self.tree.heading('#0', text='Computer')
-        self.tree.heading('state', text='Trust')
+        self.tree.heading('state', text='Status')
         self.tree.tag_configure('off', foreground=MUTED)
         self.tree.tag_configure('saved', foreground=ACCENT)
         scroll = ttk.Scrollbar(pane, command=self.tree.yview)
@@ -101,19 +153,30 @@ class Devices:
         self.block.pack(side='left', padx=5)
         self.forget = self.button(row, 'Revoke', lambda: self.decide('revoke'), PALE, ALERT)
         self.forget.pack(side='right')
-        tk.Label(left, text='Choose only your coordinator. Verify its address with your admin. The coordinator must approve this PC for its role.',
-                 bg=WHITE, fg=MUTED, justify='left', wraplength=int(260*self.scale),
+        tk.Label(left, text='Select only your coordinator (not another caller PC). Verify its Device ID with your admin.',
+                 bg=WHITE, fg=MUTED, justify='left', wraplength=int(265 * self.scale),
                  font=('Segoe UI', 9)).pack(anchor='w', pady=(10, 5))
         links = tk.Frame(left, bg=WHITE)
         links.pack(fill='x')
         for text, path in [('Invite users', 'users'), ('Manage devices', 'machines')]:
             tk.Button(links, text=text, bg=WHITE, fg=ACCENT, relief='flat', bd=0,
                       cursor='hand2', font=('Segoe UI', 9, 'underline'),
-                      command=lambda p=path: webbrowser.open('https://console.tailscale.com/admin/'+p)
+                      command=lambda p=path: webbrowser.open('https://console.tailscale.com/admin/' + p)
                       ).pack(side='left', padx=(0, 10))
 
         right = tk.Frame(body, bg=WHITE, padx=12, pady=10)
         right.grid(row=0, column=1, sticky='nsew')
+
+        # Guided 3-step indicator (shown in User mode)
+        self.steps_bar = tk.Frame(right, bg=PALE, padx=8, pady=5)
+        self.step_labels = []
+        for idx, text in enumerate(('1. Select coordinator', '2. Connect', '3. Chat & API keys')):
+            lbl = tk.Label(self.steps_bar, text=text, bg=PALE, fg=MUTED, font=('Segoe UI', 9))
+            lbl.pack(side='left', padx=(0 if idx == 0 else 8, 0))
+            self.step_labels.append(lbl)
+            if idx < 2:
+                tk.Label(self.steps_bar, text='→', bg=PALE, fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=(8, 0))
+
         actions = tk.Frame(right, bg=WHITE)
         actions.pack(fill='x', pady=(0, 8))
         self.launch = self.button(actions, 'Connect', self.connect)
@@ -121,19 +184,40 @@ class Devices:
         self.end = self.button(actions, 'Stop', self.disconnect, PALE, ALERT)
         self.end.pack(side='right')
         self.model = ttk.Checkbutton(actions, text='Real llama.cpp', variable=self.real)
-        self.bridge = self.key_window = None
-        self.tools = ttk.Frame(right)
-        ttk.Label(self.tools,text='Host / model').pack(side='left')
-        self.pick = ttk.Combobox(self.tools,state='readonly',width=30)
-        self.pick.pack(side='left',fill='x',expand=True,padx=6)
-        self.pick.bind('<<ComboboxSelected>>', lambda e:self.display(
-            self.pick.get(),'Separate history for each host. Type /new to reset this chat.',True))
-        ttk.Button(self.tools,text='API keys',command=self.api_keys).pack(side='right')
+
+        # Always-structured Host & API toolbar (shown in User mode)
+        self.tools = tk.Frame(right, bg=PALE, padx=8, pady=6)
+        host_row = tk.Frame(self.tools, bg=PALE)
+        host_row.pack(fill='x')
+        tk.Label(host_row, text='Host', bg=PALE, fg=INK, font=('Segoe UI', 9, 'bold')).pack(side='left')
+        self.pick = ttk.Combobox(host_row, state='disabled', width=34)
+        self.pick.pack(side='left', fill='x', expand=True, padx=6)
+        self.pick.bind('<<ComboboxSelected>>', lambda e: self.render_transcript())
+        self.all_check = ttk.Checkbutton(host_row, text='All hosts', variable=self.all_hosts,
+                                         command=self.toggle_all_hosts, state='disabled')
+        self.all_check.pack(side='right')
+        btn_row = tk.Frame(self.tools, bg=PALE)
+        btn_row.pack(fill='x', pady=(6, 0))
+        self.host_summary = tk.Label(btn_row, text='Connect to load hosts and generate API keys',
+                                     bg=PALE, fg=MUTED, font=('Segoe UI', 9), anchor='w')
+        self.host_summary.pack(side='left', fill='x', expand=True)
+        self.api_btn = self.button(btn_row, 'API keys', self.api_keys, BORDER, INK)
+        self.api_btn.configure(font=('Segoe UI', 9, 'bold'), padx=9, pady=3)
+        self.api_btn.pack(side='right')
+        self.new_chat_btn = self.button(btn_row, 'New chat', self.clear_chat, WHITE, INK)
+        self.new_chat_btn.configure(font=('Segoe UI', 9), padx=8, pady=3)
+        self.new_chat_btn.pack(side='right', padx=(0, 5))
+        self.refresh_hosts_btn = self.button(btn_row, 'Refresh hosts', self.refresh_hosts, WHITE, INK)
+        self.refresh_hosts_btn.configure(font=('Segoe UI', 9), padx=8, pady=3)
+        self.refresh_hosts_btn.pack(side='right', padx=(0, 5))
+
         self.log = ScrolledText(right, wrap='word', width=36, height=9, padx=10, pady=8,
                                 font=('Segoe UI', 10), bg=PALE, fg=INK,
                                 relief='flat', state='disabled', cursor='arrow')
         self.log.pack(fill='both', expand=True)
         self.log.tag_configure('title', font=('Segoe UI', 10, 'bold'), foreground=ACCENT)
+        self.log.tag_configure('user', font=('Segoe UI', 10, 'bold'), foreground=NAVY)
+        self.log.tag_configure('meta', font=('Segoe UI', 9), foreground=MUTED)
         self.log.tag_configure('error', foreground=ALERT)
         self.controls = tk.Frame(right, bg=WHITE)
         self.controls.pack(fill='x', pady=(8, 0))
@@ -145,10 +229,12 @@ class Devices:
         tk.Label(win, textvariable=self.status, bg=PALE, fg=MUTED, font=('Segoe UI', 10),
                  anchor='w', width=1).grid(row=3, column=0, sticky='ew', padx=18, pady=(0, 12))
         win.update_idletasks()
-        width = min(int(950*self.scale), win.winfo_screenwidth()-30)
-        height = min(int(660*self.scale), win.winfo_screenheight()-90)
+        width = min(int(1020 * self.scale), win.winfo_screenwidth() - 30)
+        height = min(int(700 * self.scale), win.winfo_screenheight() - 90)
         win.geometry(f'{width}x{height}')
-        win.minsize(min(width, int(750*self.scale)), min(height, int(540*self.scale)))
+        win.minsize(min(width, int(800 * self.scale)), min(height, int(560 * self.scale)))
+        self.right = right
+        self.actions = actions
 
     @staticmethod
     def button(parent, label, action, bg=ACCENT, fg=WHITE):
@@ -160,22 +246,160 @@ class Devices:
     def enabled(widget, ok):
         widget.configure(state='normal' if ok else 'disabled')
 
-    def display(self, title, text='', clear=False, error=False):
+    def update_steps(self):
+        if self.role.get() != 'user':
+            return
+        item = next(iter(self.tree.selection()), None)
+        _, online, saved, denied = self.devices.get(item, (None, False, False, False))
+        step1_done = bool(online and saved and not denied)
+        step2_done = bool(self.connected and self.bridge and not self.bridge.closed)
+        states = [
+            ('done' if step1_done else 'active'),
+            ('done' if step2_done else ('active' if step1_done else 'todo')),
+            ('active' if step2_done else 'todo'),
+        ]
+        titles = ('1. Select coordinator', '2. Connect', '3. Chat & API keys')
+        for lbl, title, state in zip(self.step_labels, titles, states):
+            if state == 'done':
+                lbl.configure(text='✓ ' + title, fg=ACCENT, font=('Segoe UI', 9, 'bold'))
+            elif state == 'active':
+                lbl.configure(text=title, fg=NAVY, font=('Segoe UI', 9, 'bold'))
+            else:
+                lbl.configure(text=title, fg=MUTED, font=('Segoe UI', 9))
+
+    def update_api_button(self):
+        active = bool(self.connected and self.bridge and not self.bridge.closed)
+        count = self.bridge.key_count() if active else 0
+        self.api_btn.configure(
+            text=f'API keys ({count})' if count else 'API keys',
+            bg=ACCENT if active else BORDER,
+            fg=WHITE if active else MUTED,
+        )
+        self.enabled(self.api_btn, active)
+        self.enabled(self.refresh_hosts_btn, active)
+        self.enabled(self.new_chat_btn, active)
+
+    def current_host_id(self):
+        idx = self.pick.current()
+        if 0 <= idx < len(self.route_ids):
+            return self.route_ids[idx]
+        return None
+
+    def sync_host_picker(self, keep_id=None):
+        if not self.bridge or self.bridge.closed:
+            self.route_ids = []
+            self.pick.configure(values=[], state='disabled')
+            self.all_check.configure(state='disabled')
+            self.all_hosts.set(False)
+            self.host_summary.configure(text='Connect to load hosts and generate API keys', fg=MUTED)
+            self.update_api_button()
+            return
+        routes, _ = self.bridge.routes_snapshot()
+        previous = keep_id or self.current_host_id()
+        self.route_ids = list(routes)
+        labels = [self.bridge.display_label(mid, self.host_busy.get(mid)) for mid in self.route_ids]
+        self.pick.configure(values=labels)
+        if self.route_ids:
+            idx = self.route_ids.index(previous) if previous in self.route_ids else 0
+            self.pick.current(idx)
+            self.pick.configure(state='readonly' if not self.all_hosts.get() else 'disabled')
+        else:
+            self.pick.set('')
+            self.pick.configure(state='disabled')
+        multi = len(self.route_ids) > 1
+        self.all_check.configure(state='normal' if multi else 'disabled')
+        if not multi:
+            self.all_hosts.set(False)
+        busy_count = sum(1 for mid in self.route_ids if self.host_busy.get(mid))
+        n = len(self.route_ids)
+        summary = f"{n} host{'s' if n != 1 else ''} connected"
+        if busy_count:
+            summary += f'  •  {busy_count} busy'
+        self.host_summary.configure(text=summary, fg=ACCENT if n else ALERT)
+        self.update_api_button()
+
+    def display(self, title, text='', clear=False, error=False, tag=None):
         self.log.configure(state='normal')
         if clear:
             self.log.delete('1.0', 'end')
-        self.log.insert('end', title+'\n', 'error' if error else 'title')
+        self.log.insert('end', title + '\n', 'error' if error else (tag or 'title'))
         if text:
-            self.log.insert('end', text+'\n')
+            self.log.insert('end', text + '\n')
         self.log.insert('end', '\n')
         self.log.see('1.0' if clear else 'end')
         self.log.configure(state='disabled')
+
+    def append_entry(self, host_id, title, text='', error=False, tag=None, to_all=False):
+        entry = (title, text, error, tag)
+        if to_all:
+            self.all_transcript.append(entry)
+            if self.all_hosts.get():
+                self.display(title, text, error=error, tag=tag)
+            return
+        self.transcripts.setdefault(host_id, []).append(entry)
+        if not self.all_hosts.get() and self.current_host_id() == host_id:
+            self.display(title, text, error=error, tag=tag)
+
+    def render_transcript(self):
+        if not self.connected or not self.bridge:
+            return
+        if self.all_hosts.get():
+            entries = self.all_transcript
+            header = ('All hosts mode', f'Messages are sent to all {len(self.route_ids)} connected hosts in parallel. Each host keeps its own conversation history.')
+        else:
+            host_id = self.current_host_id()
+            self.pick.configure(state='readonly' if self.route_ids else 'disabled')
+            if not host_id:
+                self.display('No host selected', 'Ask a host to register, then click Refresh hosts.', clear=True)
+                return
+            entries = self.transcripts.get(host_id, [])
+            routes, info = self.bridge.routes_snapshot()
+            friendly = info.get(host_id, {}).get('name', host_id)
+            header = (f'Chatting with {friendly}', f'Model ID: {host_id}\nSeparate history for this host. Click New chat or type /new to reset.')
+        self.log.configure(state='normal')
+        self.log.delete('1.0', 'end')
+        self.log.configure(state='disabled')
+        if not entries:
+            self.display(header[0], header[1], clear=True)
+            return
+        for title, text, error, tag in entries:
+            self.display(title, text, error=error, tag=tag)
+
+    def toggle_all_hosts(self):
+        if self.all_hosts.get():
+            self.pick.configure(state='disabled')
+        else:
+            self.pick.configure(state='readonly' if self.route_ids else 'disabled')
+        self.render_transcript()
+        self.input_access(chat=self.connected and self.role.get() == 'user')
+
+    def clear_chat(self):
+        if not self.connected or not self.answers:
+            return
+        if self.all_hosts.get():
+            self.all_transcript.clear()
+            for host_id in list(self.route_ids):
+                self.answers.put(('send', host_id, '/new'))
+            self.render_transcript()
+            self.status.set('Cleared conversations on all hosts.')
+        else:
+            host_id = self.current_host_id()
+            if host_id:
+                self.answers.put(('send', host_id, '/new'))
+
+    def refresh_hosts(self):
+        if not self.connected or not self.answers:
+            return
+        self.status.set('Refreshing host list (active API keys stay valid)...')
+        self.answers.put(('refresh', None))
 
     def scan(self):
         if self.thread or self.scanning:
             return
         self.scanning = True
         self.own = None
+        self.connected = False
+        self.last_guidance = None
         self.devices.clear()
         self.tree.delete(*self.tree.get_children())
         self.name.configure(text='This PC')
@@ -185,6 +409,8 @@ class Devices:
         for child in self.controls.winfo_children():
             child.pack_forget()
         self.model.pack_forget()
+        self.steps_bar.pack_forget()
+        self.tools.pack_forget()
         self.real.set(False)
         if role == 'host':
             self.model.pack(side='left', padx=10)
@@ -193,9 +419,12 @@ class Devices:
             self.display('Register with the coordinator', 'Approve the coordinator, then register your model. The default model '
                          'returns a simulated reply. You review every request here.', True)
         else:
+            self.steps_bar.pack(before=self.actions, fill='x', pady=(0, 8))
+            self.tools.pack(before=self.log, fill='x', pady=(0, 8))
             self.send_btn.pack(side='right')
             self.input.pack(side='left', fill='x', expand=True, padx=(0, 8), ipady=4)
-            self.display('Chat through a coordinator', '1. Select the coordinator, not another caller.\n2. Verify its address, then Approve & remember.\n3. Connect and choose a model host.\n\nThe coordinator and selected host can read your messages.', True)
+            self.sync_host_picker()
+            self.display('Getting started', '1. Select your coordinator on the left.\n2. Verify its Device ID, then click Approve & remember.\n3. Click Connect to chat on one or more hosts, or generate API keys for a 3rd-party app.\n\nBoth coordinator and selected host can read your prompts.', True)
         self.input_access()
         self.selected()
         def work():
@@ -232,7 +461,9 @@ class Devices:
                     self.tree.see(trusted[0])
                 elif len(peers) == 1:
                     self.tree.selection_set(self.tree.get_children()[0])
-                self.status.set('Saved coordinator selected. Check its address, then connect.' if len(trusted)==1 else 'Select your coordinator.' if peers else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
+                self.status.set('Saved coordinator selected. Click Connect to continue.' if len(trusted) == 1
+                                else 'Select your coordinator.' if peers
+                                else 'No coordinator visible. Check Tailscale membership and access, then refresh.')
             except Exception as exc:
                 self.display('Unable to read saved devices', str(exc), error=True)
                 self.status.set('Check permissions on your private device folder.')
@@ -266,6 +497,23 @@ class Devices:
         self.enabled(self.launch, online and saved and not running and not self.scanning)
         for control in [self.refresh, self.model, *self.roles]:
             self.enabled(control, not running and not self.scanning)
+        self.update_steps()
+        if self.role.get() == 'user' and not running and not self.scanning and peer:
+            guidance = (peer['id'], online, saved, denied)
+            if guidance != self.last_guidance:
+                self.last_guidance = guidance
+                if not online:
+                    self.display(peer['name'] + ' is offline',
+                                 'Wait until the coordinator is running and online on Tailscale, then click Refresh.', True)
+                elif denied:
+                    self.display(peer['name'] + ' is denied',
+                                 'Click Approve & remember if you want to trust this coordinator again.', True)
+                elif not saved:
+                    self.display('Step 1: Verify ' + peer['name'],
+                                 f"Address: {peer['ip']}\nDevice ID: {peer['id']}\n\nConfirm this is your coordinator with the admin, then click Approve & remember.", True)
+                else:
+                    self.display('Step 2: Ready to connect',
+                                 f"{peer['name']} is approved.\nClick Connect to load available hosts and open chat or generate API keys.", True)
 
     def decide(self, action):
         key = self.tree.selection()[0]
@@ -291,8 +539,9 @@ class Devices:
         except Exception as exc:
             messagebox.showerror('Could not change device access', str(exc))
             return
+        self.last_guidance = None
         self.selected()
-        self.status.set({'approve': 'Coordinator saved. Your admin must also approve this PC.',
+        self.status.set({'approve': 'Coordinator saved. Click Connect (admin must also approve this PC).',
                          'deny': 'Device denied on this PC.', 'revoke': 'Approval revoked on this PC.'}[action])
 
     def connect(self):
@@ -312,8 +561,12 @@ class Devices:
         if not messagebox.askokcancel('Start session', detail):
             return
         self.active = key
+        self.transcripts.clear()
+        self.all_transcript.clear()
+        self.host_busy.clear()
+        self.connected = False
         self.events, self.stop, self.answers = queue.Queue(), threading.Event(), queue.Queue()
-        self.display(peer['name'], 'Complete setup in the terminal.' if real else 'Starting session...', True)
+        self.display(peer['name'], 'Complete setup in the terminal.' if real else 'Connecting and loading available hosts...', True)
         self.status.set('Starting session...')
         self.thread = threading.Thread(target=device_link.start, daemon=True,
             args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers))
@@ -323,17 +576,20 @@ class Devices:
     def disconnect(self):
         if self.thread:
             self.stop.set()
+            self.connected = False
             self.input_access()
-            self.status.set('Stopping session...')
+            self.status.set('Stopping session and invalidating active API keys...')
             self.selected()
 
     def input_access(self, chat=False, review=False):
+        can_send = bool(chat and self.route_ids)
         for item in (self.input, self.send_btn):
-            self.enabled(item, chat)
+            self.enabled(item, can_send)
         for item in (self.allow, self.deny):
             self.enabled(item, review)
-        self.pick.configure(state='readonly' if chat else 'disabled')
-        if chat:
+        self.send_btn.configure(text='Send to all' if self.all_hosts.get() else 'Send')
+        self.update_api_button()
+        if can_send:
             self.input.focus_set()
 
     def api_keys(self):
@@ -344,64 +600,284 @@ class Devices:
             self.key_window.lift()
             return
         win = self.key_window = tk.Toplevel(self.win)
-        win.title('QwenPool / Local API keys')
-        frame = ttk.Frame(win,padding=18)
-        frame.pack(fill='both',expand=True)
-        ttk.Label(frame,text='Connect an OpenAI-compatible app',font=('Segoe UI',13,'bold')).pack(anchor='w')
-        ttk.Label(frame,text='Keys allow text chat on all listed hosts until revoked or disconnected.\nOnly paste into trusted local apps. Keep QwenPool open.').pack(anchor='w',pady=8)
-        def copy(value):
+        win.title('QwenPool   /   API keys for 3rd-party apps')
+        win.configure(bg=PALE)
+        win.geometry(f'{int(660 * self.scale)}x{int(640 * self.scale)}')
+        win.minsize(int(560 * self.scale), int(520 * self.scale))
+
+        def flash(btn, text, orig):
+            btn.configure(text=text)
+            win.after(1200, lambda: btn.winfo_exists() and btn.configure(text=orig))
+
+        def copy(value, btn=None, orig='Copy'):
             win.clipboard_clear()
             win.clipboard_append(value)
-        def field(label,value):
-            bar=ttk.Frame(frame)
-            bar.pack(fill='x',pady=4)
-            ttk.Label(bar,text=label,width=12).pack(side='left')
-            box=ttk.Entry(bar,width=46)
-            box.insert(0,value)
-            box.configure(state='readonly')
-            box.pack(side='left',expand=True,fill='x')
-            ttk.Button(bar,text='Copy',command=lambda:copy(value)).pack(side='right')
-        field('Base URL','http://127.0.0.1:18767/v1')
-        for name in bridge.routes:
-            field('Model ID',name)
-        ttk.Label(frame,text='Active keys by ID').pack(anchor='w',pady=(10,2))
-        keys=tk.Listbox(frame,height=4,exportselection=False)
-        keys.pack(fill='x')
-        for label in list(bridge.keys):
-            keys.insert('end',label)
+            if btn:
+                flash(btn, 'Copied!', orig)
+
+        frame = tk.Frame(win, bg=PALE, padx=16, pady=12)
+        frame.pack(fill='both', expand=True)
+
+        # Header + live server status
+        tk.Label(frame, text='Connect a 3rd-party OpenAI-compatible app', bg=PALE, fg=NAVY,
+                 font=('Segoe UI', 13, 'bold')).pack(anchor='w')
+        status_var = tk.StringVar()
+        status_lbl = tk.Label(frame, textvariable=status_var, bg=PALE, fg=ACCENT,
+                              font=('Segoe UI', 9, 'bold'))
+        status_lbl.pack(anchor='w', pady=(2, 8))
+
+        # Connection details card
+        conn_card = tk.Frame(frame, bg=WHITE, padx=12, pady=10)
+        conn_card.pack(fill='x', pady=(0, 8))
+        url_row = tk.Frame(conn_card, bg=WHITE)
+        url_row.pack(fill='x')
+        tk.Label(url_row, text='Base URL', width=10, anchor='w', bg=WHITE, fg=INK,
+                 font=('Segoe UI', 9, 'bold')).pack(side='left')
+        url_box = ttk.Entry(url_row)
+        url_box.pack(side='left', fill='x', expand=True, padx=6)
+        url_copy = ttk.Button(url_row, text='Copy',
+                              command=lambda: copy(url_box.get(), url_copy, 'Copy'))
+        url_copy.pack(side='right')
+
+        hosts_header = tk.Frame(conn_card, bg=WHITE)
+        hosts_header.pack(fill='x', pady=(8, 2))
+        tk.Label(hosts_header, text='Connected hosts / Model IDs', bg=WHITE, fg=INK,
+                 font=('Segoe UI', 9, 'bold')).pack(side='left')
+        ttk.Button(hosts_header, text='Refresh hosts', command=self.refresh_hosts).pack(side='right')
+        hosts_box = tk.Frame(conn_card, bg=WHITE)
+        hosts_box.pack(fill='x')
+
+        # Generate key card
+        gen_card = tk.Frame(frame, bg=WHITE, padx=12, pady=10)
+        gen_card.pack(fill='x', pady=(0, 8))
+        tk.Label(gen_card, text='Generate a new API key', bg=WHITE, fg=INK,
+                 font=('Segoe UI', 10, 'bold')).pack(anchor='w')
+        name_row = tk.Frame(gen_card, bg=WHITE)
+        name_row.pack(fill='x', pady=(6, 4))
+        tk.Label(name_row, text='App / label', width=10, anchor='w', bg=WHITE, fg=MUTED,
+                 font=('Segoe UI', 9)).pack(side='left')
+        name_entry = ttk.Entry(name_row)
+        name_entry.pack(side='left', fill='x', expand=True, padx=6)
+        name_entry.insert(0, '')
+
+        scope_mode = tk.StringVar(value='all')
+        scope_vars = {}
+        scope_frame = tk.Frame(gen_card, bg=WHITE)
+        scope_frame.pack(fill='x', pady=(2, 6))
+        ttk.Radiobutton(scope_frame, text='All session hosts (includes future refreshes)',
+                        variable=scope_mode, value='all',
+                        command=lambda: render_host_checks()).pack(anchor='w')
+        ttk.Radiobutton(scope_frame, text='Only selected hosts:',
+                        variable=scope_mode, value='selected',
+                        command=lambda: render_host_checks()).pack(anchor='w')
+        checks_box = tk.Frame(scope_frame, bg=WHITE, padx=18)
+        checks_box.pack(fill='x')
+
+        def render_host_checks():
+            for child in checks_box.winfo_children():
+                child.destroy()
+            routes, info = bridge.routes_snapshot()
+            enabled = scope_mode.get() == 'selected'
+            for mid in routes:
+                var = scope_vars.setdefault(mid, tk.BooleanVar(value=True))
+                friendly = info.get(mid, {}).get('name', mid)
+                cb = ttk.Checkbutton(checks_box, text=f'{friendly} ({mid})', variable=var,
+                                     state='normal' if enabled else 'disabled')
+                cb.pack(anchor='w')
+
+        # Active keys table card
+        keys_card = tk.Frame(frame, bg=WHITE, padx=12, pady=10)
+        keys_card.pack(fill='both', expand=True, pady=(0, 8))
+        tk.Label(keys_card, text='Active keys', bg=WHITE, fg=INK,
+                 font=('Segoe UI', 10, 'bold')).pack(anchor='w', pady=(0, 4))
+        keys_tree = ttk.Treeview(keys_card, columns=('id', 'access', 'uses', 'created'),
+                                 height=4, selectmode='browse')
+        keys_tree.heading('#0', text='Label')
+        keys_tree.heading('id', text='Key ID')
+        keys_tree.heading('access', text='Hosts')
+        keys_tree.heading('uses', text='Uses')
+        keys_tree.heading('created', text='Created')
+        keys_tree.column('#0', width=int(130 * self.scale))
+        keys_tree.column('id', width=int(110 * self.scale))
+        keys_tree.column('access', width=int(150 * self.scale))
+        keys_tree.column('uses', width=int(55 * self.scale), anchor='center')
+        keys_tree.column('created', width=int(75 * self.scale), anchor='center')
+        keys_tree.pack(fill='both', expand=True)
+
+        def refresh_keys_table():
+            sel = keys_tree.selection()
+            keys_tree.delete(*keys_tree.get_children())
+            for item in bridge.list_keys():
+                access = 'All session hosts' if item['allowed'] is None else f"{len(item['allowed'])} selected"
+                keys_tree.insert('', 'end', iid=item['id'], text=item['name'],
+                                 values=(item['id'], access, item['requests'], item['last_used'] or item['created']))
+            if sel and keys_tree.exists(sel[0]):
+                keys_tree.selection_set(sel[0])
+            self.update_api_button()
+
+        def refresh_hosts_panel():
+            url_box.configure(state='normal')
+            url_box.delete(0, 'end')
+            url_box.insert(0, bridge.url)
+            url_box.configure(state='readonly')
+            if bridge.is_running():
+                status_var.set(f'● Local API running on {bridge.url}')
+                status_lbl.configure(fg=ACCENT)
+            else:
+                status_var.set('○ Starts automatically when you generate your first API key')
+                status_lbl.configure(fg=MUTED)
+            for child in hosts_box.winfo_children():
+                child.destroy()
+            routes, info = bridge.routes_snapshot()
+            for mid in routes:
+                friendly = info.get(mid, {}).get('name', mid)
+                busy = self.host_busy.get(mid, info.get(mid, {}).get('busy', False))
+                r = tk.Frame(hosts_box, bg=WHITE)
+                r.pack(fill='x', pady=2)
+                tk.Label(r, text=f"{friendly}  [{'Busy' if busy else 'Ready'}]", width=22,
+                         anchor='w', bg=WHITE, fg=ALERT if busy else ACCENT,
+                         font=('Segoe UI', 9)).pack(side='left')
+                box = ttk.Entry(r)
+                box.insert(0, mid)
+                box.configure(state='readonly')
+                box.pack(side='left', fill='x', expand=True, padx=4)
+                btn = ttk.Button(r, text='Copy ID')
+                btn.configure(command=lambda m=mid, b=btn: copy(m, b, 'Copy ID'))
+                btn.pack(side='right')
+            render_host_checks()
+
         def create():
+            allowed = None
+            if scope_mode.get() == 'selected':
+                routes, _ = bridge.routes_snapshot()
+                allowed = [mid for mid in routes if scope_vars.get(mid) and scope_vars[mid].get()]
+                if not allowed:
+                    messagebox.showwarning('No host selected', 'Check at least one host for this API key.', parent=win)
+                    return
             try:
-                label,key=bridge.issue()
-            except (OSError,RuntimeError) as exc:
-                messagebox.showerror('Cannot start API',str(exc),parent=win)
+                label, key = bridge.issue(name=name_entry.get().strip(), allowed_models=allowed)
+            except (OSError, RuntimeError) as exc:
+                messagebox.showerror('Cannot start API', str(exc), parent=win)
                 return
-            keys.insert('end',label)
-            popup=tk.Toplevel(win)
-            popup.title('Save this key now')
-            ttk.Label(popup,text='Shown once. Copy into the API key field of your local app.',padding=12).pack()
-            box=ttk.Entry(popup,width=70)
-            box.insert(0,key)
+            name_entry.delete(0, 'end')
+            refresh_hosts_panel()
+            refresh_keys_table()
+            routes, _ = bridge.routes_snapshot()
+            sample_model = (allowed or list(routes))[0] if (allowed or routes) else 'coordinator/local-model'
+            access_desc = 'All session hosts' if allowed is None else ', '.join(allowed)
+
+            popup = tk.Toplevel(win)
+            popup.title('Save your API key now')
+            popup.configure(bg=WHITE)
+            pad = tk.Frame(popup, bg=WHITE, padx=18, pady=14)
+            pad.pack(fill='both', expand=True)
+            tk.Label(pad, text='API key created — shown once', bg=WHITE, fg=NAVY,
+                     font=('Segoe UI', 12, 'bold')).pack(anchor='w')
+            tk.Label(pad, text=f'Key ID: {label}   •   Access: {access_desc}\nPaste this key into your trusted local app. Keep QwenPool connected.',
+                     bg=WHITE, fg=MUTED, justify='left', font=('Segoe UI', 9)).pack(anchor='w', pady=(4, 8))
+            box = ttk.Entry(pad, width=68)
+            box.insert(0, key)
             box.configure(state='readonly')
-            box.pack(padx=12)
-            ttk.Button(popup,text='Copy key and close',command=lambda:(copy(key),popup.destroy())).pack(pady=12)
+            box.pack(fill='x', pady=(0, 10))
+            prow = tk.Frame(pad, bg=WHITE)
+            prow.pack(fill='x')
+            copy_key_btn = self.button(prow, 'Copy key', None)
+            copy_key_btn.configure(command=lambda: copy(key, copy_key_btn, 'Copy key'))
+            copy_key_btn.pack(side='left')
+            curl_btn = self.button(prow, 'Copy cURL test', None, PALE, INK)
+            curl_btn.configure(command=lambda: copy(_curl_snippet(bridge.url, sample_model, key), curl_btn, 'Copy cURL test'))
+            curl_btn.pack(side='left', padx=6)
+            self.button(prow, 'Done', popup.destroy, PALE, INK).pack(side='right')
             popup.grab_set()
-        def revoke():
-            if keys.curselection():
-                i=keys.curselection()[0]
-                bridge.revoke(keys.get(i))
-                keys.delete(i)
-        ttk.Button(frame,text='Generate API key',command=create).pack(side='left',pady=8)
-        ttk.Button(frame,text='Revoke selected',command=revoke).pack(side='right')
+
+        def revoke_selected():
+            sel = keys_tree.selection()
+            if sel:
+                bridge.revoke(sel[0])
+                refresh_keys_table()
+
+        def revoke_all():
+            if bridge.key_count() and messagebox.askokcancel('Revoke all keys', 'Disable every active API key for this session?', parent=win):
+                bridge.revoke_all()
+                refresh_keys_table()
+
+        gen_btns = tk.Frame(gen_card, bg=WHITE)
+        gen_btns.pack(fill='x', pady=(4, 0))
+        self.button(gen_btns, 'Generate API key', create).pack(side='left')
+
+        key_btns = tk.Frame(keys_card, bg=WHITE)
+        key_btns.pack(fill='x', pady=(6, 0))
+        self.button(key_btns, 'Revoke selected', revoke_selected, PALE, ALERT).pack(side='left')
+        self.button(key_btns, 'Revoke all', revoke_all, PALE, ALERT).pack(side='left', padx=6)
+
+        # Quick setup snippet buttons (placeholders only — no secret)
+        snip_row = tk.Frame(frame, bg=PALE)
+        snip_row.pack(fill='x', pady=(0, 4))
+        tk.Label(snip_row, text='Snippets:', bg=PALE, fg=MUTED, font=('Segoe UI', 9, 'bold')).pack(side='left')
+
+        def sample_models():
+            routes, _ = bridge.routes_snapshot()
+            return list(routes) or ['coordinator/local-model']
+
+        b_curl = ttk.Button(snip_row, text='Copy cURL',
+                            command=lambda: copy(_curl_snippet(bridge.url, sample_models()[0]), b_curl, 'Copy cURL'))
+        b_curl.pack(side='left', padx=5)
+        b_oc = ttk.Button(snip_row, text='Copy OpenCode JSON',
+                          command=lambda: copy(_opencode_snippet(bridge.url, sample_models()), b_oc, 'Copy OpenCode JSON'))
+        b_oc.pack(side='left', padx=5)
+        b_py = ttk.Button(snip_row, text='Copy Python',
+                          command=lambda: copy(_python_snippet(bridge.url, sample_models()[0]), b_py, 'Copy Python'))
+        b_py.pack(side='left', padx=5)
+
+        tk.Label(frame,
+                 text='Text chat only (GET /v1/models, POST /v1/chat/completions). Streaming returns a buffered reply.\n'
+                      'Disable tools, images, structured output & Responses API mode. Disconnect invalidates all keys.',
+                 bg=PALE, fg=MUTED, justify='left', font=('Segoe UI', 8)).pack(anchor='w', pady=(2, 0))
+
+        self._api_refresh = lambda: (refresh_hosts_panel(), refresh_keys_table())
+        refresh_hosts_panel()
+        refresh_keys_table()
+
+        def poll():
+            if not win.winfo_exists() or not self.bridge or self.bridge.closed:
+                return
+            refresh_keys_table()
+            if bridge.is_running():
+                status_var.set(f'● Local API running on {bridge.url}')
+                status_lbl.configure(fg=ACCENT)
+            self.key_refresh_job = win.after(1000, poll)
+
+        poll()
 
     def send(self):
         prompt = self.input.get().strip()
-        if not prompt or self.input.instate(['disabled']):
+        if not prompt or self.input.instate(['disabled']) or not self.bridge:
             return
         self.input.delete(0, 'end')
-        self.input_access()
-        self.display('You', prompt, clear=prompt.strip() == '/new')
-        self.answers.put((self.pick.get(),prompt))
-        self.status.set('Waiting for the selected host...')
+        if self.all_hosts.get():
+            targets = list(self.route_ids)
+            if not targets:
+                return
+            if prompt == '/new':
+                self.all_transcript.clear()
+                for host_id in targets:
+                    self.answers.put(('send', host_id, '/new'))
+                self.render_transcript()
+                self.status.set('Cleared conversations on all hosts.')
+                return
+            self.append_entry(None, 'You (to all hosts)', prompt, tag='user', to_all=True)
+            self.answers.put(('broadcast', targets, prompt))
+            self.status.set(f'Sent to {len(targets)} hosts in parallel...')
+            return
+        host_id = self.current_host_id()
+        if not host_id:
+            return
+        if prompt == '/new':
+            self.answers.put(('send', host_id, '/new'))
+            return
+        self.append_entry(host_id, 'You', prompt, tag='user')
+        self.answers.put(('send', host_id, prompt))
+        self.status.set(f'Waiting for {host_id}...')
 
     def answer(self, allow):
         if str(self.allow['state']) == 'disabled':
@@ -416,38 +892,87 @@ class Devices:
         while not self.events.empty():
             kind, text = self.events.get_nowait()
             if kind == 'error':
+                self.connected = False
                 self.input_access()
                 self.display('Session error', text, error=True)
                 self.status.set('Session error. See details above.')
             elif kind == 'done':
+                self.connected = False
                 self.input_access()
                 if text:
                     self.status.set(text)
             elif self.stop.is_set():
                 continue
             elif kind == 'bridge':
-                self.bridge=text
-                self.pick.configure(values=list(text.routes))
-                self.pick.current(0)
-                self.tools.pack(before=self.log,fill='x',pady=(0,8))
+                self.bridge = text
+                self.connected = True
+                self.sync_host_picker()
+                self.render_transcript()
+                self.update_steps()
+            elif kind == 'catalog':
+                added, removed = text
+                self.sync_host_picker()
+                if self.key_window and self.key_window.winfo_exists() and hasattr(self, '_api_refresh'):
+                    self._api_refresh()
+                parts = []
+                if added:
+                    parts.append(f"+{len(added)} added")
+                if removed:
+                    parts.append(f"-{len(removed)} removed")
+                note = f"Hosts refreshed ({', '.join(parts)})." if parts else 'Hosts refreshed. No changes.'
+                self.status.set(note + ' Active API keys remain valid.')
+                self.input_access(chat=self.role.get() == 'user')
+            elif kind == 'catalog_error':
+                self.status.set('Could not refresh hosts: ' + text)
+            elif kind == 'host_busy':
+                host_id, is_busy = text
+                self.host_busy[host_id] = is_busy
+                self.sync_host_picker()
+            elif kind == 'host_cleared':
+                host_id = text
+                self.transcripts[host_id] = []
+                if not self.all_hosts.get() and self.current_host_id() == host_id:
+                    self.render_transcript()
+                self.status.set(f'Conversation cleared for {host_id}.')
+            elif kind == 'host_reply':
+                host_id, reply, elapsed, err = text
+                routes, info = self.bridge.routes_snapshot() if self.bridge else ({}, {})
+                friendly = info.get(host_id, {}).get('name', host_id)
+                label = f'{friendly}  •  {elapsed:.1f}s'
+                if err:
+                    self.append_entry(host_id, label + '  (failed)', err, error=True)
+                    if self.all_hosts.get():
+                        self.append_entry(None, label + '  (failed)', err, error=True, to_all=True)
+                    self.status.set(f'{friendly}: request failed')
+                else:
+                    self.append_entry(host_id, label, reply)
+                    if self.all_hosts.get():
+                        self.append_entry(None, label, reply, to_all=True)
+                    self.status.set(f'{friendly} replied ({elapsed:.1f}s)')
             elif kind == 'review':
                 self.display('Review before approving', text, True)
                 self.input_access(review=True)
                 self.status.set('Approve only if you trust the entire request.')
             elif kind in ('reply', 'ready'):
                 if kind == 'reply':
-                    self.display('Assistant', text)
-                elif text:
+                    host_id = self.current_host_id()
+                    if host_id and self.bridge:
+                        self.append_entry(host_id, 'Assistant', text)
+                    else:
+                        self.display('Assistant', text)
+                elif text and not self.connected:
                     self.display('Connected', text)
                 self.input_access(chat=self.role.get() == 'user')
-                self.status.set('Connected')
+                self.status.set(text if kind == 'ready' else 'Connected')
             else:
                 self.status.set(text)
         if self.thread and not self.thread.is_alive() and self.events.empty():
-            self.tools.pack_forget()
-            self.bridge=None
+            self.connected = False
+            self.bridge = None
+            self.host_busy.clear()
             if self.key_window and self.key_window.winfo_exists():
                 self.key_window.destroy()
+            self.sync_host_picker()
             self.thread = self.active = None
             self.input_access()
             self.input.configure(state='normal')
@@ -457,7 +982,7 @@ class Devices:
             if self.closing:
                 self.win.destroy()
                 return
-            self.status.set('Session ended. You can reconnect or choose another device.')
+            self.status.set('Session ended. All API keys invalidated. You can reconnect anytime.')
         self.win.after(100, self.tick)
 
     def close(self):
