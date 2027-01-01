@@ -20,10 +20,10 @@ umask 077
 RELEASE_TAG="v0.1.6-rc2.prototype.final"
 BASE_URL="https://github.com/Ace6Rings/QwenPool/releases/download/${RELEASE_TAG}"
 WIN_ZIP_NAME="QwenPool-Windows.zip"
-WIN_ZIP_SHA="28462f7965ae597c1942371d3a28e4d60fe9867fe1cdbcc0a25ef44815244943"
+WIN_ZIP_SHA="d5a17ecf4a54de1f8c961be61488500a7ceba79135e95b014fa7d751ed71a853"
 LINUX_TAR_NAME="QwenPool-Linux.tar.gz"
-LINUX_TAR_SHA="f48049f806b1d2c740fbe0ac88ccea07700870e58006e4a29508baf1b925f0af"
-COORD_ZIP_SHA="8f9157bb801fcb42523e8414b2c06080277dc5f5463aa9a0676898f183834081"
+LINUX_TAR_SHA="107975fe9f348fc04397995dd1d2befd6e6a39806607b5e4983f88132f355b24"
+COORD_ZIP_SHA="80de59340ea9b7e85ea9974ea5123a55a4505426ddc2b526fef795837cf5fa39"
 
 # Colors when attached to a terminal
 if [[ -t 1 ]]; then
@@ -516,12 +516,16 @@ launch_role() {
             host)        ps_role="Host" ;;
             coordinator) ps_role="Coordinator" ;;
             ace)         ps_role="Ace" ;;
+            applet)      ps_role="Applet" ;;
             check)       ps_role="Check" ;;
             *) fail "Unknown role: $role"; return 1 ;;
         esac
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_native_path "$ps_script")" -Role "$ps_role"
     else
         case "$role" in
+            applet)
+                bash "$LINUX_ROOT/Applet.sh"
+                ;;
             user|host|coordinator|check|local)
                 bash "$LINUX_ROOT/start.sh" "$role"
                 ;;
@@ -538,6 +542,7 @@ menu() {
     check_status
     while true; do
         printf '\n%s=== QwenPool Setup (%s) ===%s\n' "$C_BOLD" "$RELEASE_TAG" "$C_RESET"
+        echo "  0) Applet (Tray GUI)    (T3-styled app: Host, Caller, Analytics, Proxy)"
         echo "  1) Use a model          (Multi-host chat + 3rd-party API keys)"
         echo "  2) Host a model         (Share a local model with the pool)"
         echo "  3) Coordinator          (Relay server for hosts & callers)"
@@ -551,6 +556,7 @@ menu() {
         printf '\nChoose an option: '
         read -r choice || break
         case "$choice" in
+            0) launch_role applet ;;
             1) launch_role user ;;
             2) launch_role host ;;
             3) launch_role coordinator ;;
@@ -579,7 +585,7 @@ case "$cmd" in
         [[ -n "$PY_CMD" ]] || { fail "Python 3.10+ is required."; exit 1; }
         run_verify
         ;;
-    user|host|coordinator|ace|check|local)
+    user|host|coordinator|ace|applet|check|local)
         [[ -n "$PY_CMD" ]] || { fail "Python 3.10+ is required."; exit 1; }
         launch_role "$cmd"
         ;;

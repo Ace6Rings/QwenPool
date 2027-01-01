@@ -16,6 +16,8 @@ Use the same network and coordinator protocol on Linux and Windows. If the coord
 
 One-file setup: run `bash QwenPool-Setup.sh` for a guided menu covering User, Host, Coordinator, status, and full local verification (`bash QwenPool-Setup.sh verify`).
 
+Desktop Applet: run `./Applet.sh` (or download `QwenPool-Applet-linux-x86_64` from the release) for the dark system-tray applet with auto-reconnect, Host model selector & analytics, Caller analytics (including live calling-host count), unlimited API keys & Swarm Proxy, and Coordinator view. A `.desktop` entry is included as `qwenpool-applet.desktop`.
+
 ## Terminal and desktop
 
 The launcher chooses a graphical window when a working display and Tk are available. Add --terminal to any role to use a terminal or SSH session. On the coordinator, type approve host 1 or approve caller 2 using the numbers shown after verifying the device IDs. Use revoke caller 2 to remove access. Enter refreshes the list. On a client select the coordinator by number or type revoke 1. Use /exit to leave chat or Ctrl+C to stop hosting.

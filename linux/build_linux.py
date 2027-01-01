@@ -7,14 +7,14 @@ import hashlib, io, sys, tarfile, zipfile, gzip
 root = Path(__file__).resolve().parent
 source, target = map(Path, sys.argv[1:])
 digest = lambda data: hashlib.sha256(data).hexdigest()
-if digest(source.read_bytes()) != '8f9157bb801fcb42523e8414b2c06080277dc5f5463aa9a0676898f183834081':
+if digest(source.read_bytes()) != '80de59340ea9b7e85ea9974ea5123a55a4505426ddc2b526fef795837cf5fa39':
     raise SystemExit('Choose the original QwenPool-Coordinator.zip from the final prototype release.')
 files = {}
 with zipfile.ZipFile(source) as z:
     for name in z.namelist():
         files['app/' + name.split('/',1)[1]] = z.read(name)
-for name in ('Host.sh','User.sh','Coordinator.sh','Check.sh','start.sh','setup.sh','console.py',
-             'directory.py','test_console.py','launch.py','START-HERE.txt'):
+for name in ('Applet.sh','Host.sh','User.sh','Coordinator.sh','Check.sh','start.sh','setup.sh','console.py',
+             'directory.py','test_console.py','launch.py','START-HERE.txt','qwenpool-applet.desktop'):
     files[name] = (root/name).read_bytes().replace(b'\r\n',b'\n')
 files['SHA256SUMS.txt'] = ''.join(digest(v)+'  '+k+'\n' for k,v in sorted(files.items())).encode()
 with target.open('xb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as gz:

@@ -21,6 +21,8 @@ Allow TCP 18766 to the coordinator only over Tailscale. Devices already on the s
 
 One-file setup: double-click QwenPool-Setup.cmd (or run bash QwenPool-Setup.sh in Git Bash) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, firewall status, and full local self-verification (verify).
 
+Desktop Applet: run Applet.cmd (or download QwenPool-Applet-windows-x86_64.exe from the release) for the dark system-tray applet with auto-reconnect, Host model selector & analytics, Caller analytics (including live calling-host count), unlimited API keys & Swarm Proxy, and Coordinator view.
+
 Choose ONE coordinator mode
 * Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.
 * Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. Updated callers choose hosts directly. Legacy default buttons affect older clients only.

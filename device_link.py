@@ -40,8 +40,10 @@ def host_loop(worker, valid, emit, stop, answers, auto_approve=None):
             if not valid() or stop.is_set():
                 return
             try:
+                started = time.monotonic()
                 worker.approve(dict(id=job, allow=True))
                 emit('auto_approved', job)
+                emit('host_served', time.monotonic() - started)
             except pool.PoolError as exc:
                 if exc.status != 409:
                     raise

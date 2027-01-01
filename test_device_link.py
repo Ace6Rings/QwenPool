@@ -78,7 +78,8 @@ class SessionTest(unittest.TestCase):
                 stop.set()
         link.host_loop(worker, lambda: True, emit, stop, queue.Queue(), auto_approve=auto)
         worker.approve.assert_called_once_with({'id': 'job-1', 'allow': True})
-        self.assertEqual(emitted, [('auto_approved', 'job-1')])
+        self.assertEqual(emitted[0], ('auto_approved', 'job-1'))
+        self.assertEqual(emitted[1][0], 'host_served')
 
     @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
     @patch.object(wire, 'WIRE', 0)

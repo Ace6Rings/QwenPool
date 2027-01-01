@@ -114,6 +114,13 @@ class Bridge:
         self.slots = threading.BoundedSemaphore(64)
         self._rr = 0
         self._busy = set()
+        self._metrics_lock = threading.Lock()
+        self._total_requests = 0
+        self._active_requests = 0
+        self._error_requests = 0
+        self._total_latency = 0.0
+        self._total_tokens = 0
+        self._active_hosts = set()
 
     def _start_locked(self):
         if self.server is None:
@@ -283,6 +290,36 @@ class Bridge:
                 meta['requests'] += 1
                 meta['last_used'] = time.strftime('%H:%M:%S')
 
+    def _begin_call(self, host_id):
+        with self._metrics_lock:
+            self._total_requests += 1
+            self._active_requests += 1
+            if host_id:
+                self._active_hosts.add(host_id)
+
+    def _end_call(self, host_id, elapsed, tokens=0, error=False):
+        with self._metrics_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            if host_id:
+                self._active_hosts.discard(host_id)
+            self._total_latency += max(0.0, elapsed)
+            self._total_tokens += max(0, int(tokens))
+            if error:
+                self._error_requests += 1
+
+    def metrics_snapshot(self):
+        with self._metrics_lock:
+            completed = max(0, self._total_requests - self._active_requests)
+            avg = (self._total_latency / completed) if completed else 0.0
+            return {
+                'requests': self._total_requests,
+                'active': self._active_requests,
+                'calling_hosts': len(self._active_hosts),
+                'errors': self._error_requests,
+                'avg_latency': avg,
+                'tokens': self._total_tokens,
+            }
+
     def model_list(self, allowed):
         with self.lock:
             hosts = [n for n in self.routes if allowed is None or n in allowed]
@@ -449,19 +486,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.fail(401, 'Key revoked.')
         bridge._record_use(label)
         served_model = model
+        started = time.monotonic()
+        bridge._begin_call(None if is_auto else model)
         try:
             if is_auto:
                 served_model, answer = bridge.complete_auto(messages, allowed=allowed)
             else:
                 answer = bridge.complete(model, messages)
         except Exception:
+            bridge._end_call(None if is_auto else model, time.monotonic() - started, error=True)
             return self.fail(503, 'Host busy, declined or offline. Refresh hosts in QwenPool.')
         if not bridge.accepts(auth):
+            bridge._end_call(None if is_auto else model, time.monotonic() - started, error=True)
             return self.fail(401, 'Key revoked.')
         prompt_tokens = sum(_estimate_tokens(m['content']) for m in messages)
         completion_tokens = _estimate_tokens(answer)
+        total_tokens = prompt_tokens + completion_tokens
+        bridge._end_call(None if is_auto else model, time.monotonic() - started, tokens=total_tokens, error=False)
         usage = dict(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                     total_tokens=prompt_tokens + completion_tokens)
+                     total_tokens=total_tokens)
         meta = dict(id='chatcmpl-' + secrets.token_hex(12), created=int(time.time()), model=served_model)
         message = dict(role='assistant', content=answer)
         if stream:

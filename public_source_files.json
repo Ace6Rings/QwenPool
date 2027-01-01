@@ -77,6 +77,11 @@
     "ace.py",
     "test_ace.py",
     "caller_api.py",
-    "test_caller_api.py"
+    "test_caller_api.py",
+    "supervisor.py",
+    "tray.py",
+    "applet.py",
+    "build_applet.py",
+    "test_applet.py"
   ]
 }

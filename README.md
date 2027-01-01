@@ -24,6 +24,16 @@ Allow TCP 18766 to the coordinator only over Tailscale. **Devices already on the
 
 Run **`bash QwenPool-Setup.sh`** (Linux, macOS, or Windows Git Bash) or double-click **`QwenPool-Setup.cmd`** (Windows) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, environment/firewall checks, and full local self-verification (`bash QwenPool-Setup.sh verify`).
 
+## Standalone Applet (Windows & Linux)
+
+For the most stable hosting and calling experience, run the **T3 Code-styled QwenPool Applet** (`QwenPool-Applet-windows-x86_64.exe` / `Applet.cmd` on Windows, or `QwenPool-Applet-linux-x86_64` / `./Applet.sh` on Linux):
+
+* **System tray, Tailscale sign-in & auto-reconnect** — Built-in **Sign in to Tailscale** button when offline (opens official browser SSO via `tailscale up` and auto-detects login every 5s), exponential-backoff reconnection, live uptime/retry counters, tray quick-actions (Start/Stop, Restart, API keys & Proxy, Auto-reconnect toggle, Quit), and optional close-to-tray.
+* **Host view** — One-click **Start hosting**, **Select models** button (synthetic demo or dedicated `llama.cpp` with auto-detected local `.gguf` files), **Auto-approve prompts** toggle (ON by default), and live analytics (`HOST STATUS`, `REQUESTS SERVED`, `AVG LATENCY`, `SELECTED MODEL`).
+* **Caller view** — Live analytics strip (`CALLING HOSTS`, `REQUESTS`, `AVG LATENCY`, `EST. TOKENS`, `ERRORS`), multi-host dropdown, **All hosts** parallel broadcast, **Refresh**, and the **API keys & Proxy** dialog (`qwenpool/auto` load-balancing + unlimited keys).
+* **Coordinator view** — Live `Swarm hosts: X / 64 online` bar, tailnet auto-allow toggle, peer table, and `Approve` / `Deny` / `Revoke` controls.
+* **Build from source** — `python build_applet.py --out dist --name QwenPool-Applet` (uses PyInstaller; see `.github/workflows/build-applet.yml`).
+
 Choose ONE coordinator mode
 * Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.
 * Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. Updated callers choose hosts directly. Legacy default buttons affect older clients only.

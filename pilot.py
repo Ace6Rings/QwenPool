@@ -170,12 +170,15 @@ def smoke(root, count, interactive=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['hub','devices','host-ui','local','share','join','check','demo','worker','coordinator','fixture','fixture-host','probe'])
+    parser.add_argument('mode',choices=['applet','hub','devices','host-ui','local','share','join','check','demo','worker','coordinator','fixture','fixture-host','probe'])
     parser.add_argument('--jobs',type=int,choices=range(2,101),default=4,metavar='2..100')
     parser.add_argument('--no-browser',action='store_true')
     args = parser.parse_args()
     integrity()
     print('QwenPool',pool.VERSION)
+    if args.mode == 'applet':
+        import applet
+        return applet.main([])
     if args.mode == 'hub':
         import hub_ui
         hub_ui.main()

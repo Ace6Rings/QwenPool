@@ -1,9 +1,9 @@
 # Windows PowerShell 5.1+ | QwenPool Coordinator
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Ace','Host','User','Coordinator','Check')] [string]$Role
+    [Parameter(Mandatory=$true)][ValidateSet('Applet','Ace','Host','User','Coordinator','Check')] [string]$Role
 )
 $ErrorActionPreference = 'Stop'
-$expected = '8f9157bb801fcb42523e8414b2c06080277dc5f5463aa9a0676898f183834081'
+$expected = '80de59340ea9b7e85ea9974ea5123a55a4505426ddc2b526fef795837cf5fa39'
 $archive = Join-Path $PSScriptRoot 'QwenPool-Coordinator.zip'
 function Find-PoolPython {
     foreach ($name in 'py.exe','python.exe') {
@@ -50,7 +50,7 @@ try {
         throw "Package verification failed. Replace $archive with the bundled Coordinator archive"
     }
     Write-Host 'Python and Tailscale found. Release checksum verified.'
-    $mode = @{Ace='ace';Coordinator='hub';Host='host-ui';User='devices';Check='check'}[$Role]
+    $mode = @{Applet='applet';Ace='ace';Coordinator='hub';Host='host-ui';User='devices';Check='check'}[$Role]
     if ($Role -ne 'Check') {
         while ($true) {
             $status = & $ts status --json | ConvertFrom-Json
