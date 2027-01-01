@@ -170,12 +170,23 @@ def smoke(root, count, interactive=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=['check','demo','worker','coordinator','fixture','fixture-host','probe'])
+    parser.add_argument('mode',choices=['local','share','join','check','demo','worker','coordinator','fixture','fixture-host','probe'])
     parser.add_argument('--jobs',type=int,choices=range(2,101),default=4,metavar='2..100')
     parser.add_argument('--no-browser',action='store_true')
     args = parser.parse_args()
     integrity()
     print('QwenPool',pool.VERSION)
+    if args.mode in ('local','share','join'):
+        import quick
+        try:
+            quick.run(args.mode)
+        except (KeyboardInterrupt, EOFError):
+            print('Session closed.')
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) in (10048,10013):
+                raise RuntimeError('Port busy or blocked. Close other quick sessions and check local access.') from None
+            raise
+        return 0
     if args.mode=='probe':
         import getpass
         require(sys.stdin.isatty(),'Use an interactive console')

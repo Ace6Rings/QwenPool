@@ -17,6 +17,11 @@ if errorlevel 1 (
 )
 echo QwenPool 0.1.6-rc2  /  private pilot
 echo.
+echo L  Chat on this PC
+echo H  Host for one Tailscale device
+echo J  Join with a private invitation
+echo.
+echo Advanced tools
 echo 1  Run automated local checks
 echo 2  Try chat with a disposable simulated model
 echo 3  Run coordinator
@@ -26,10 +31,13 @@ echo 6  Host the synthetic model for the multi-PC test
 echo 7  Test an approved caller tunnel to the demo worker
 echo 8  Exit
 echo.
-choice /C 12345678 /N /M "Choose a number: "
+choice /C 12345678LHJ /N /M "Choose a letter or number: "
 set "PICK=%errorlevel%"
 if "%PICK%"=="8" exit /b 0
 set "MODE="
+if "%PICK%"=="9" set "MODE=local"
+if "%PICK%"=="10" set "MODE=share"
+if "%PICK%"=="11" set "MODE=join"
 if "%PICK%"=="1" set "MODE=check"
 if "%PICK%"=="2" set "MODE=demo"
 if "%PICK%"=="3" set "MODE=coordinator"

@@ -55,6 +55,14 @@
     ".gitattributes",
     "test_pilot_chat.py",
     "make_pilot.py",
-    ".github/windows_fixture.py"
+    ".github/windows_fixture.py",
+    "quick.py",
+    "quickhost.py",
+    "quickcall.py",
+    "quicknet.py",
+    "test_quick.py",
+    "test_quickhost.py",
+    "test_quickcall.py",
+    "test_quicknet.py"
   ]
 }

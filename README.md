@@ -1,4 +1,19 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
+# Quick sessions • local preview based on 0.1.6-rc2
+
+Extract the entire ZIP into its own writable folder on Windows with Python 3.10+. Double-click **START-HERE.cmd**. Choose a letter. Start with simulated prompts. The numbered tools below are still available.
+
+* **L — Chat on this PC.** Press Enter for a simulated model, confirm with Y, type a message, then review and approve with Y. No browser or credentials needed.
+* **H — Host.** Sign both trusted PCs into the same Tailscale network first. Pick the caller by device name and address. Choose the model and confirm. Send only the QP1/ line over a private channel. Leave the window open and review each incoming request. Enter declines. Ctrl+C ends the session.
+* **J — Join.** Paste the invitation into the hidden prompt, press Enter and verify the host name before confirming. Type messages directly. Use /new to clear the conversation or /exit to disconnect. The invitation can be reused from that device until the host stops. The host sees the whole conversation.
+
+For real inference on L or H, type R and supply the port, key and per-slot context of an already running dedicated, keyed loopback llama.cpp server. The app discovers its single model and checks /slots. Worker settings including the backend key persist under %LOCALAPPDATA%/QwenPoolQuick/worker. Never send the server key. Test with simulated data across both devices before real use.
+
+The host builds one worker, coordinator and temporary caller grant. Only the caller gateway is forwarded on the Tailscale IPv4 address, TCP 18766, for the selected source IP. Both ends use loopback 18765 for matching Host checks. No changes to firewall, device enrollment or tailnet policy. If disconnected, check Tailscale sign-in, device approval, and permission from caller to host on TCP 18766. Close other quick sessions if the port is busy. Do not expose any ports publicly. Use trusted devices only. This preview has not been qualified on two physical PCs.
+
+Command equivalents are python pilot.py local, share and join. For persistent multi-worker pools use the original advanced workflow below. Its manual tunnel instructions apply only to those numbered modes.
+
+---
 # QwenPool
 
 Share a local AI model with approved friends. Each host controls which requests run on their PC.
