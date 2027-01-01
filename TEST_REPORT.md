@@ -1,9 +1,118 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-# QwenPool 0.1.6-rc2 | Historical reference below
+# QwenPool coordinated private preview — verification
 
-**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC2.
+**Status as of 2027-01-01:** controlled qualification only; not a production
+security certification, not a public release, and not proof of an installed
+friend-device deployment. Follow the [current setup guide](QUICKSTART-PREVIEW.md).
 
----
+## Verified runtime candidate
+
+The tested fair-queue runtime source archive has SHA-256
+`0433161c35cbc826ed282a30c58143461c3f5ec5856ea881feb378f478d107b9`.
+The runtime code stayed unchanged for the subsequent documentation revision.
+Its independently verified unsigned Windows bundle and Linux AppImage passed
+their packaged startup checks.
+
+| Environment / check | Observed result |
+| --- | --- |
+| Linux source suite | 325 passed, 14 skips (339 total) |
+| Native Windows source suite | 328 passed, 11 skips (339 total) |
+| Packaged synthetic pilot | 12 individually approved jobs, all completed |
+| Windows executable integrity | 1,182 manifest-listed files independently matched |
+| Linux AppImage | Built, extracted and packaged `--check` passed |
+| Native Windows UI | Desktop chat and headless 390px mobile fixture passed |
+| Windows close during work | Eight repeated close-in-flight cycles passed on the preceding runtime snapshot |
+| Coordinator persistence | Completed usage and revocation survived a controlled restart |
+
+Platform-specific and optional skips are not failures but are not completed
+tests. The later documentation-only snapshot passed 327 Linux tests with 14
+skips (341 total), including two new active-guide guards and the 12-job pilot.
+The table describes these specific snapshots, not every release or machine.
+
+## Actual local model transport and saturation
+
+Three matched pairs of four real SmolLM2-135M CPU worker processes
+were run in one isolated Linux VM using disposable state and synthetic loopback
+identities. In each eight-request burst, the old scheduler completed four and
+returned four explicit 503 responses. The bounded queue completed eight of
+eight in all three repetitions (24/24 versus 12/24). Queued requests waited;
+this is an admission/completion improvement, not a token-generation speed claim.
+
+A mixed-model lab with one Qwen2.5-Coder-0.5B and two SmolLM2-135M workers
+verified exact-model routing using test-only aliases. An unauthorized
+explicit alias returned 403 without dispatching any worker. Eight simultaneous
+mixed requests all completed, and worker log counts confirmed that the explicit
+rare model was not replaced by another model. Revocation returned 401
+and the other key remained usable; the denial survived restart.
+These are real inference processes, not separate physical machines or actual
+Swift/Basalt performance tests.
+
+The managed CPU lifecycle was tested with actual cold load, warm reuse, idle
+unload and relaunch through approved disposable local requests on Windows and
+Linux. The qualified Windows pilot is the exact pinned model/runtime documented
+in the setup guide. No real GPU-drain attestation, hard GPU utilization cap or
+production engine compatibility is implied.
+
+A separate experimental tool-call gateway lab completed simultaneous genuine
+Qwen3.5-0.8B structured-call/result exchanges with measured accounting, but
+this is **not enabled in the coordinated application**, and T3 Code integration
+has not yet been field-qualified.
+
+## Subsequent independently reviewed repairs
+
+The host-review candidate was developed and tested separately from the
+queued-identity candidate. Independent source audit approved both narrowly
+scoped changes. The host-review Linux suite passed 338 tests, with 14 skips
+(352 total), and the packaged 12-job pilot. The queued-identity Linux source
+suite passed 337 tests, with 14 skips (351 total). These are individual
+candidate results, not a substitute for checking their integration.
+
+- The old native UI callbacks displayed only 4,013 characters (owner,
+  including a truncation notice) or 16,000 characters (remote host) of an
+  18,000-character fixture while permitting approval. The repair shows a
+  complete escaped bounded preview, including caller device alias as a
+  coordinator assertion, model/output cap and all messages. An over-cap
+  request declines before managed inference. Managed review expires after
+  120 seconds; decisions and clear events are bound to exact tickets and
+  final authorization rechecks occur before proceeding.
+- At 32 waiting tickets, a matched controlled synthetic proof-latency
+  experiment (40 ms transport WHOIS, 40 ms status, 200 ms serialized issuer
+  status) observed baseline queue-only maximum 10.037 seconds versus 5.003
+  seconds after the repair. Baseline performed 153 proof stages during the
+  wait; the candidate performed none while workers stayed occupied. Initial
+  eligibility, fresh actual dispatch/egress checks and exact authorization
+  remain required. The test measured injected latency, not actual Tailscale
+  performance. The five-second window is a predispatch cutoff, not an absolute
+  response time. A lost or possibly started submission remains uncertain;
+  no replay or fallback.
+- A third clean Windows Sandbox trial via the official CLI established a
+  normal-user session with networking and all redirection disabled and only
+  a read-only package mapping. It successfully copied and independently
+  verified all 1,182 files of the tested runtime package. The guest's access/
+  trust/policy controls blocked execution of the unsigned applet. The session
+  was stopped without changing trust controls; executable startup in a fresh
+  guest is still unverified. Do not attribute the failure to a specific
+  Windows protection without further documented evidence.
+
+## Remaining release gates
+
+- Fresh Windows-machine onboarding: a protected offline Windows Sandbox
+  verified package integrity but blocked executable launch. Native package
+  checks do not substitute for a clean guest. Trusted signing/clean-device
+  validation remains a release decision; do not bypass security protections.
+- A mutually approved real multi-device Tailscale test, including connection
+  recovery and correct revocation, on the exact reconciled candidate. No
+  public endpoints, actual peer permission changes or live swarm release
+  were made during the isolated testing.
+- Actual phone/remote browser behavior and authenticated private transport/TLS
+  qualification; current mobile preview remains disabled.
+- Real GPU/Swift/Basalt hardware profiles, actual physical cancellation
+  verification, and the third-party coding-harness workflow with independent
+  concurrent tool-using agents.
+
+Do not infer these are complete from a passing synthetic suite.
+
+## Historical verification (archived, not current release claims)
 
 # Qwen Pool 0.1.5 candidate — verification
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->

@@ -186,7 +186,7 @@ class Security013(unittest.TestCase):
             self.assertNotIn("wheelhouse",rel.parts)
             self.assertNotIn(rel.name,{"worker.json","coordinator.json","audit.json"})
             if rel.name=="LICENSE":continue
-            upstream={"runtime-notices/tcl-9.0.5-license.terms":"c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16","runtime-notices/tk-9.0.5-license.terms":"2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198"}
+            upstream={"runtime-notices/tcl-8.6.12-license.terms":"c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16","runtime-notices/tk-8.6.12-license.terms":"2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198","runtime-notices/tcl-9.0.5-license.terms":"c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16","runtime-notices/tk-9.0.5-license.terms":"2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198","runtime-notices/appimage-type2-runtime-LICENSE.txt":"aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1","runtime-notices/appimage-type2-signing-pubkey.asc":"db8b615eb5bbf5e8418d52906b4a492960926370e2c5041ad6acaccda56ef0c6"}
             if name in upstream:self.assertEqual(hashlib.sha256((root/rel).read_bytes()).hexdigest(),upstream[name]);continue
             if rel.suffix==".json":json.loads((root/rel).read_text());continue
             prefix=(root/rel).read_text(encoding="utf8")[:500]

@@ -130,6 +130,25 @@ class OSSecurity(unittest.TestCase):
                         self.assertLess(time.monotonic()-start,1.5)
                 self.assertEqual(call_http(p,"GET","/v1/models",token=key)[0],200)
             finally:h.shutdown();h.server_close();c.close()
+    def test_unauthorized_small_body_rejected_without_parsing_or_waiting(self):
+        with tempfile.TemporaryDirectory() as td:
+            w=pool.Worker(Path(td)/"worker",0,backend=lambda *_:self.fail("unauthorized dispatch"))
+            h=server(w,"worker");p=h.server_port
+            try:
+                with patch.object(w,"rpc",side_effect=AssertionError("unauthorized RPC")) as rpc:
+                    # A complete malformed body is rejected by auth, not parsing.
+                    c=http.client.HTTPConnection("127.0.0.1",p,timeout=2)
+                    c.request("POST","/rpc",body=b"not-json",headers={"Content-Type":"application/json"})
+                    r=c.getresponse();self.assertEqual(r.status,401);r.read();c.close()
+                    # Client waiting for auth response sends no body. Denial is
+                    # immediate and subsequent discard has an absolute cap.
+                    with socket.create_connection(("127.0.0.1",p),2) as sock:
+                        sock.sendall(f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n".encode())
+                        start=time.monotonic();data=sock.recv(4096)
+                        self.assertIn(b"401",data.split(b"\r\n")[0])
+                        self.assertLess(time.monotonic()-start,1)
+                    rpc.assert_not_called()
+            finally:h.shutdown();h.server_close();w.pause()
     def test_cli_ports(self):
         for args in (["worker","--port","0"],["worker","--port","70000"],["coordinator","--port","8764","--admin-port","8764"]):
             r=subprocess.run([sys.executable,str(Path(pool.__file__)),*args],capture_output=True,timeout=5)

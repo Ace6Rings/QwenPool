@@ -1,282 +1,157 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-# QwenPool | Final prototype prerelease
-
-Joining an existing pool
-1. Extract the entire Windows ZIP. Keep the inner ZIP intact. Use a normal Windows account with Python 3.10+ and Tk. Join the intended Tailscale network.
-2. Run User.cmd. Select the coordinator (Ace for the Ace pool), verify its address with the admin, then Approve & remember and Connect. Send Hello. Use /new to clear chat.
-3. If you see a permissions error, run Check-Caller.cmd. Caller approvals now use a separate private folder under LocalAppData/QwenPoolCaller-v1. You may need to approve the coordinator again.
-4. Reconnect after a restart or change of host. Never select a friend's caller PC as coordinator.
-
-
-## Multiple hosts and API keys
-
-Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (`1. Select coordinator` → `2. Connect` → `3. Chat & API keys`).
-
-* **Multiple hosts & one-click hosting:** Hosts inside your tailnet just click **Start hosting** — no device approvals and no per-prompt approvals (incoming prompts are auto-approved by default, with an optional checkbox to switch to manual review). Pick a host from the **Host** dropdown to view its separate conversation history, or tick **All hosts** to send one prompt to every connected host in parallel with per-host elapsed times. Click **Refresh hosts** at any time to discover newly registered hosts or update Ready/Busy status **without disconnecting or revoking your API keys**. Up to 64 remote hosts can register. Friendly host names appear alongside model IDs (`coordinator/local-model`, `host-0123456789ab/demo`) without exposing host IP addresses.
-* **Unlimited API keys & optional Swarm Proxy:** Click **API keys & Proxy** to start/stop the OpenAI-compatible proxy (`127.0.0.1:18767/v1` by default, or bind to your Tailscale IPv4 to share across your tailnet, with a configurable port) and generate **unlimited** API keys. Keys default to **full swarm access** (all hosts + **`qwenpool/auto`** round-robin load-balancing, including newly joined hosts). Optional per-host scoping is also available. Use the built-in **Copy cURL**, **Copy OpenCode JSON**, and **Copy Python** snippet buttons.
-* **Linux terminal commands:** `/hosts`, `/use N`, `/all PROMPT`, `/refresh`, `/proxy [PORT|stop]`, `/api`, `/key [NAME]`, `/keys`, `/revoke ID`, `/revoke-all`, `/new`, `/exit`. Avoid recording the terminal when printing a new key.
-* **Supported API:** `GET /v1/models`, `GET /v1/models/<id>`, and `POST /v1/chat/completions` with Bearer authentication. Text only (accepts plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (with optional `stream_options.include_usage`) followed by `data: [DONE]`. System and developer messages become labeled user text. `response_format: null` and `{"type": "text"}` are accepted. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.
-
-Admin setup
-Allow TCP 18766 to the coordinator only over Tailscale. **Devices already on the same tailnet can connect automatically without manual approval** (the coordinator console itself stays local and secured). Use **Deny** or **Revoke** anytime to block a specific device, or untick **Allow same-tailnet devices without approval** on the coordinator to switch back to explicit-approval mode. Both the coordinator and serving host can read prompts. Only use trusted machines.
-
-## One-file setup launcher
-
-Run **`bash QwenPool-Setup.sh`** (Linux, macOS, or Windows Git Bash) or double-click **`QwenPool-Setup.cmd`** (Windows) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, environment/firewall checks, and full local self-verification (`bash QwenPool-Setup.sh verify`).
-
-## Standalone Applet (Windows & Linux)
-
-For the most stable hosting and calling experience, run the **T3 Code-styled QwenPool Applet** (`QwenPool-Applet-windows-x86_64.exe` / `Applet.cmd` on Windows, or `QwenPool-Applet-linux-x86_64` / `./Applet.sh` on Linux):
-
-* **System tray, Tailscale sign-in & auto-reconnect** — Built-in **Sign in to Tailscale** button when offline (opens official browser SSO via `tailscale up` and auto-detects login every 5s), exponential-backoff reconnection, live uptime/retry counters, tray quick-actions (Start/Stop, Restart, API keys & Proxy, Auto-reconnect toggle, Quit), and optional close-to-tray.
-* **3 independent concurrent roles** — Switching between `Caller API`, `Host Model`, and `Coordinator` tabs **never stops** any running role. A single PC with permissions (like the tailnet owner) can run **all 3 roles simultaneously**.
-* **Caller API (no coordinator required)** — Discovers tailnet hosts directly on TCP `18768` (including self) without exposing specific desktop names or IPs. Gives callers a clean **analytics strip** (`SWARM HOSTS`, `CALLING NOW`, `REQUESTS`, `AVG LATENCY`, `EST. TOKENS`, `ERRORS`), **Swarm Proxy** controls (`127.0.0.1:18767/v1`, `qwenpool/auto`), and an **unlimited API key generator** with cURL / OpenCode JSON / Python snippets.
-* **Host Model** — One-click **Start hosting** (direct TCP `18768`, auto-approve ON by default), **Select models** button (synthetic demo or dedicated `llama.cpp` with auto-detected local `.gguf` files), and live analytics (`HOST STATUS`, `REQUESTS SERVED`, `AVG LATENCY`, `SELECTED MODEL`).
-* **Coordinator (owner administration only)** — Strictly for the **Tailscale network owner** (verified live via `https://tailscale.com/cap/is-owner` on an untagged node in `tailscale status --json`). Optional for API calls; manages peer policy, `Deny` / `Revoke`, and live swarm overview.
-* **Build from source** — `python build_applet.py --out dist --name QwenPool-Applet` (uses PyInstaller; see `.github/workflows/build-applet.yml`).
-
-Choose ONE coordinator mode
-* Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.
-* Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. Updated callers choose hosts directly. Legacy default buttons affect older clients only.
-
-Ace requires these existing files under your Windows home folder in Documents/Codex/LocalQwen
-  apps/llama/llama-server.exe and its runtime libraries
-  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
-Use a compatible llama.cpp build with CUDA and the specified model. Keep local ports 8096 and 18765 free. No model files, credentials or prior approvals are included.
-
-One request per host at a time. This is a desktop chat prototype. Check.cmd runs the application checks. Linux instructions are included with the Linux download.
-
-See [Linux setup](linux/START-HERE.txt) for Linux desktop and terminal launchers.
-
-## Session behavior
-
-Both PCs initiate outbound connections to the coordinator. The host keeps its connection open. The caller contacts the coordinator for discovery and each chat request. The coordinator relays messages over the registered connection and never gives either side a direct connection to the other. Both coordinator and host can read prompts. No gateway credential is sent to either client over the tailnet. Each device approval covers the entire computer.
-
-Remote hosts register independently. If the host changes or the coordinator restarts, reconnect before sending further messages. No automatic replay. Revocation cannot retract data already delivered or guarantee cancellation of running inference. Network sign-in and key expiry still apply. Device decisions are stored under %LOCALAPPDATA%/QwenPoolDevices. Real backend settings stay under %LOCALAPPDATA%/QwenPoolQuick/worker.
-
-Check.cmd runs a local synthetic diagnostic. This is a desktop chat preview. Physical three-PC networking and real inference still require field verification. The underlying pilot displays 0.1.6-rc2. The legacy numbered modes below are separate tools and are not needed for this flow.
-
----
-# Previous releases (historical)
-
-Share a local AI model with approved friends. Each host controls which requests run on their PC.
-
-## Try QwenPool on one Windows PC
-
-[**Download QwenPool-0.1.6-rc2.zip**](https://github.com/Ace6Rings/QwenPool/releases/download/v0.1.6-rc2/QwenPool-0.1.6-rc2.zip) · [Python for Windows](https://www.python.org/downloads/windows/) · [Full setup guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc2/START-HERE.md)
-
-You need **Windows and Python 3.10 or newer**. The demo simulates a model on your PC. You can try both sides without a GPU, a model download, a second computer or a VPN.
-
-1. Right-click the downloaded ZIP and choose **Extract All**. Open the extracted folder.
-2. Double-click **START-HERE.cmd**. Choose **1** to check your setup. Look for **Local synthetic checks complete**.
-3. Open **START-HERE.cmd** again and choose **2**. Leave that window open.
-4. Open the two addresses from the window in separate browser tabs. Copy the **owner key** into the **Host** tab and the **caller token** into the **Caller** tab.
-5. Send “Hello” in **Caller**. Switch to **Host** and click **Approve this job**. Return to **Caller**.
-
-You should see **“Synthetic quickstart passed. No real model ran.”** Press Enter in the terminal to end the demo. The temporary keys expire when it closes.
-
-**Keep both keys private.** If anything fails, share the step number and error message only. Leave out keys, screenshots of the terminal, prompts and personal files.
-
-### Testing with friends
-
-Have each friend pass the local demo first. The [multi-PC guide](https://github.com/Ace6Rings/QwenPool/blob/v0.1.6-rc2/START-HERE.md#persistent-test-with-a-coordinator-and-a-worker) covers the private coordinator, host consent and individual caller tokens. Joining the network alone does not grant access. Keep dashboard and model ports private.
-
-This prerelease is for synthetic testing. Real Swift/Basalt inference, physical GPU release and cross-machine pairing still need verification. Use the named ZIP above for the tested build.
-
-<details>
-<summary>Archived 0.1.5 technical reference and SSH relay format</summary>
-
-# QwenPool 0.1.6-rc2 | Historical reference below
-
-**Use [START-HERE.md](START-HERE.md) for this pilot.** The following archived notes describe an earlier build. Its setup, checks, release guarantees and packaging instructions do not apply to RC2.
-
----
-
-# Qwen Pool 0.1.5 candidate
-<!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-
-**Private, opt-in inference swarm for local AI models.** A coordinator routes independent requests across available consenting PCs. Each contributor runs their own resident model and can see, approve, pause, or revoke its use. Callers select model/effort/lane, not machines. No split-model inference, remote shell, telemetry, new account service, or public AI endpoint.
-
-## Quickstart — synthetic, one PC, no real model
-
-1. **Launch the synthetic server:** run the release executable with the arguments demo-model --port 8097. Source fallback: python entry.py demo-model --port 8097. This server returns a fixed dummy response and never runs real inference.
-2. **Launch worker desktop:** qwenpool worker-desktop (Windows: qwenpool.exe worker-desktop), or use the source START-WORKER.cmd. In the visible worker window choose Show owner dashboard key, open Permissions, and authenticate locally. Set endpoint http://127.0.0.1:8097/v1, exact model synthetic-demo, alias demo, project synthetic-test, and permitted task lanes. Save. Go online, initially with per-job approval.
-3. **Launch coordinator:** qwenpool coordinator (source: python entry.py coordinator, or START-COORDINATOR.cmd). Open http://127.0.0.1:8764/ with its temporary owner key from the console. Create approved project synthetic-test, register This PC (local worker, no SSH), then grant yourself an individual caller token for that project and interactive lane. The token is shown once; keep it private. Do not share tokens.
-4. **Use chat:** http://127.0.0.1:8765/. Sign in with your individual token, send a test question, approve it in the host worker. Expected text: “Synthetic quickstart passed. No real model ran.” Worker owner sees job/caller information and local metadata audit. Ordinary caller does not see that audit.
-5. After the synthetic test, select your already-running trusted local inference runtime and model, update capabilities and consent explicitly. To add friends: each owner installs/runs a worker, reviews project/caller grants, and pairs through a verified dedicated SSH key on an approved private network. Never expose public ports. T3/OpenCode uses the caller gateway as a scoped custom provider; see below.
-
-**Release gate:** source and controlled synthetic tests only are not equivalent to independent production security certification. Verify native Windows, Linux platform compatibility, live T3/OpenCode and actual model behavior before real projects. A native Linux release only runs on a compatible system with required OS libraries. Windows must be compiled and tested natively. Custom executables are unsigned.
-
-## Install and run
-
-- **Native archives:** extract the entire one-directory bundle, keeping its internal read-only assets with the executable. No administrator privileges or installation required. Use qwenpool.exe on Windows or ./qwenpool on Linux; launch without arguments for the desktop worker; coordinator, worker --no-browser, demo-model, pairing-info, relay, and --version are command modes. Do not relocate only the executable or use its transient packaging directory as the SSH target. State, config, keys and audit remain in the owner's separate user data directory.
-- **Portable source:** Python 3.10+ with Tkinter for desktop GUI. Windows INSTALL.cmd explicitly asks before copying its source application/license files to the current account's LocalAppData\QwenPool\app. Alternatively run python entry.py worker-desktop or python entry.py coordinator in the extracted folder. Linux users can use python3 entry.py worker --no-browser and open the local dashboard. If Python is absent, install from an official trusted source separately: https://www.python.org/downloads/.
-- The application does not install models or third-party runtime packages, start automatically, request elevation, create accounts, change SSH/firewall/system settings, or use the internet. The owner separately runs their selected trusted local model server, e.g. a configured OpenAI-compatible loopback endpoint such as http://127.0.0.1:8096/v1 or http://127.0.0.1:8080/v1. The exact backend model identifier is configurable, not tied to a hardware brand or one model.
-- Coordinator owner admin http://127.0.0.1:8764/, caller chat/API http://127.0.0.1:8765/, worker owner dashboard http://127.0.0.1:8766/. Bind loopback only. Admin/worker owner dashboard keys are randomly generated per process, entered out-of-band from owner console/native window, never in public page HTML or URL/storage. Lock/reload discards browser memory. Never tunnel owner ports.
-
-## Individual caller permission and host transparency
-
-Coordinator owner creates a project (explicit approval for its text scope), then issues a separate **individual caller credential** for one named authorized person, one project and selected task lanes. One-way SHA-256 hashes of high-entropy tokens are saved; plaintext caller token is shown only on grant creation or explicit rotation. No raw token appears in lists or logs. Older shared project tokens are invalidated on upgrade; create new named grants. Each caller gets their own active/queued job cap (default four, owner configurable 1–16), caller-specific job list and cancellation. Same-project membership does not allow other people's job metadata/cancel. To share broader access deliberately, issue the relevant scoped grants rather than reusing tokens.
-
-Disable a caller/project to block new requests and cancel existing work; re-enabling is reversible and reactivates the same caller bearer. For permanent invalidation rotate that individual's token (old bearer unusable forever), or keep the old grant permanently disabled. Token rotation does not automatically grant new project or lane scope. Owner-only token issuance/rotation returns a new bearer once; keep it private. Permissions must be explicit and are rechecked at dispatch, including already-authenticated requests waiting to submit. Critical lane admission headroom protects against a queue filled by ordinary requests.
-
-Every host can review their own pending and active input context in the authenticated worker UI, including the **paired coordinator's authorized caller label/ID**, project, model alias, lane and purpose. Labels are coordinator assertions within a trusted pairing, not independent legal identity verification. Pending/active text stays in RAM; the bounded host-only metadata audit records name/ID, project, model, lane, fixed safe purpose label, receive/start/end/estimated duration/status. No automatic prompt-content or raw token persistence in audit. Owner config controls audit retention (default 200 entries/7 days, configurable 10–2000 and 1–30 days), clear deletes past records; active jobs may record end status later. Idle maintenance persists pruning. Worker models may have their own logs; configure those separately. Purpose is a predefined category, not arbitrary secret text.
-
-Startup is paused. A worker settings change is committed to memory only after the complete prospective record is saved; failed writes preserve the prior settings, pause the worker and require a successful reviewed save before resuming. If a revocation cannot be saved, it is still applied in the running process, current work is suppressed/cancelled, and the app reports that saved settings/credentials may be older. Resolve storage and save the reviewed restrictive settings before restart. Host can approve each pending job or explicitly remember a reviewed caller for later time-limited automatic approval; timed consent applies only to individually remembered callers of approved projects, not new callers. The host can locally deny/revoke a caller, revoke a project, or pause/revoke the whole worker. Restore a deny entry only reopens per-job review; local project re-grant requires explicit permission changes. A stale settings form cannot silently undo a revoke. Pending/active work is cancelled and further retained result/events suppressed where possible. Data already transmitted to a host or caller cannot be recalled. Stale coordinator health may permit one SSH-encrypted submission to reach a newly revoked host before rejection; such a submission does not authorize new inference. Model runtime GPU cancellation behavior varies; timeout interrupts the app's own connection, then pauses worker until owner confirms its engine is ready.
-
-## Heterogeneous fleet and swarm skill
-
-Up to **32 PCs**, one active inference slot per participating PC, up to 64 active/queued coordinator jobs. All endpoints must run the same protocol version 0.1.5; prior versions are incompatible. Submit includes the exact version and worker's opaque capability revision observed during heartbeat, so changed in-app model/permissions/settings reject stale dispatch before inference. This is not automatic detection of a model engine silently changed outside Qwen Pool; owner must pause and reverify after changing their runtime. No pooled model tensors or unmanaged concurrent GPU requests.
-
-- **Interactive / qwenpool/auto:** choose fastest estimated eligible available finish. Default max output 512.
-- **Bulk / qwenpool/bulk:** necessary bounded repetitive or low-difficulty work; prefer an adequate slower or bulk-only node so stronger PCs can handle harder/critical tasks. Send independent long tasks early. Default max output 1024.
-- **Critical / qwenpool/critical:** only workers whose owner explicitly confirms independent relevant model quality tests. Faster hardware does not imply smarter code. Estimate shortest compatible finish. Default max output 2048.
-- **Explicit model:** qwenpool/ALIAS, qwenpool/bulk.ALIAS or qwenpool/critical.ALIAS. Model aliases are arbitrary, not machine identifiers. Real alias up to 55 chars; auto, bulk, critical and lane prefixes reserved. Explicit alias, owner-granted lane, output/context/time limits, supported tools/reasoning and project scope always override speed preference.
-- Critical jobs get queue priority, then Interactive, then Bulk; no running job is preempted. Owner reserve (default one ready fastest qualified critical slot per enabled project's overlapping capacity) protects top-ranked nodes from Bulk. Mixed idle capacity can take Bulk if spare beyond reserve and no compatible higher-priority work waits. Set reserve 0 explicitly to permit unrestricted mixed-node spillover. Interactive work can still use a mixed slot; designated critical-only nodes are the hard guarantee against noncritical tasks. This is scheduling, not real-time reservation across hostile/untrusted peers. Default four global admission headroom slots kept for Critical and an additional four slots for Interactive, both owner-configurable 0–16. Bulk cannot occupy these reserved admission slots. Global 64 and per-caller limits are enforced before a streaming HTTP 200; over-capacity requests return HTTP 429 without eviction.
-- ETA uses declared generation rate/TTFT or observed end-to-end usage and when available streamed first-content/decode statistics. Prompt-length scaling is an estimate. No assumption that all hardware is identical; owner-declared memory budget is informational, actual runtime owns memory. Verify model quality and actual context limits on representative fixtures. Requested owner output/context/time caps are explicit. Conflicting max_tokens/max_completion_tokens are refused; one normalized max_tokens field goes to the backend. Auto reasoning uses the owner-approved backend default; Off maps to none, Low/Medium/High only if supported. Alternate reasoning/chat_template_kwargs overrides and conflicting extra_body values are rejected.
-- Queue wait up to 30 seconds; job total deadline up to 1,950 seconds including queue/approval, local inference hard wall deadline separately owner-set 10–1,800 seconds. Approval expires after 120 seconds. Terminal coordinator job metadata retains up to 256 recent completed items for up to 600 seconds, independent of dashboard polls.
-
-Portable orchestration skill: skills/qwen-pool-swarm/SKILL.md with dispatch contract reference. It is not auto-installed. Integrate into your chosen T3/OpenCode/Codex skill workflow after review. The parent can be a separate approved local model or another existing orchestrator, with its own endpoint. A good parent decomposes reliably, gives precise contracts, dispatches deterministic work early in parallel, keeps logical sessions and resident engines when useful, independently verifies output, and minimizes correction/rework tokens. It does not assume physical worker KV affinity across requests or send unapproved data to a fallback provider.
-
-## More PCs — private SSH, explicitly consenting owners only
-
-No automated administrative setup, remote command execution, or external signup. Each owner uses a dedicated **non-admin** account, enables their existing OS vendor's OpenSSH server only if they choose, and restricts inbound SSH to the approved private coordinator IP. Keep inference/admin/worker ports loopback. Use a separate dedicated identity and one trusted coordinator domain per worker; do not reuse a personal/admin/repo key.
-
-1. Worker owner starts the installed worker application under the dedicated account, grants approved project and model, initially paused. Confirm local model endpoint is owned/authorized. The forced relay runs under the same account and uses its worker state.
-2. Coordinator generates a new dedicated OpenSSH ed25519 key, e.g. ssh-keygen -t ed25519 -f path/to/qwenpool-worker-key, protects it locally, and shares only its public key privately with the owner. Unattended noninteractive SSH needs a newly generated purposely scoped key with appropriate account permissions. Never remove or weaken the passphrase on an existing personal or administrative key to use this app. This app does not send private key contents.
-3. Worker owner verifies host public key physically and generates the **proposed restricted authorized_keys entry**, using the stable installed executable:
-   
-       qwenpool pairing-info --host-public-key PATH_TO_HOST_ED25519_PUBLIC_KEY --coordinator-public-key PATH_TO_COORDINATOR_PUBLIC_KEY --coordinator-ip APPROVED_PRIVATE_IP
-   
-   Source equivalent: python entry.py pairing-info with same flags. This helper reads only the two explicitly named public keys and prints public fingerprint and proposed restriction. It does not grant SSH access. The owner reviews and applies only to the dedicated account with appropriate owner ACLs, source IP restriction, no forwarding/PTY, key-only and forced command. On frozen build, forced command targets stable installed qwenpool[.exe] relay, not a temporary extraction path or Python.
-4. Independently compare the public host SHA256 fingerprint out of band before pairing. Coordinator admin registers private IP, SSH port, dedicated username, local private-key path, verified public host key/fingerprint and explicit project scope. Transport uses pinned host key, fixed OS OpenSSH executable path, disables automatic host-key updates and DNS trust, ignores external SSH config, disallows forwarding/proxy/agent/password/TTY and uses constant relay command + bounded structured JSON. The SSH client restricts negotiated transport ciphers to OpenSSH ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM, with no fallback to non-AEAD ciphers. It fails closed when no mutually supported cipher exists. These are OpenSSH transport protections; Qwen Pool does not implement an independent application AEAD envelope, cryptographic replay-prevention protocol, or automatic key rotation. Caller bearer rotation and worker key replacement remain explicit owner actions. Existing Windows OpenSSH cipher compatibility and restrictive key behavior require a native synthetic test before real use.
-5. Verify on the actual installed host with a synthetic project. Request a benign alternative command (e.g. echo NOT_ALLOWED), while supplying a status JSON RPC, using the pinned dedicated key: only fixed relay status JSON may be returned, never requested shell output. Independently verify forwarding and password access denied. If restrictions fail remove key immediately; do not proceed with real data. Windows OpenSSH restriction behavior must be tested on each actual Windows installation. Linux loopback restricted SSH has passed isolated tests.
-6. Owner locally approves first request and optionally remembers the caller for timed consent. Host can revoke an individual, project or entire worker; coordinator can remove worker and revoke access. For durable transport removal the worker owner removes only the coordinator's restricted public key.
-
-Official documentation: https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse ; https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_server_configuration ; https://man.openbsd.org/sshd .
-
-### Phone or remote caller
-
-Keep coordinator online. Forward **only caller port 8765** via an independently owner-approved private SSH/VPN tunnel. Example on a device with its own verified tunnel client:
-
-    ssh -N -o StrictHostKeyChecking=yes -o UserKnownHostsFile=PATH_TO_VERIFIED_DEDICATED_KNOWN_HOSTS -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 OWNER_APPROVED_TUNNEL_ACCOUNT@PRIVATE_COORDINATOR_IP
-
-Populate the dedicated known_hosts file with the verified coordinator host public key using an independently checked SHA-256 fingerprint; never accept an unverified key at first connection. The tunnel account must be separate, least-privilege and limited to the caller port. Not the restricted worker relay account. Never publish port 8764, 8766, inference ports or plaintext internet/LAN proxies. The caller opens http://127.0.0.1:8765 through the protected tunnel and signs in using their own token. iPhone tunnel setup depends on approved platform/client; not tested or configured here. Signout aborts/reloads the page; the chat and token are not stored persistently by the browser UI (export explicitly downloads chat).
-
-## T3 Code / OpenCode
-
-The gateway provides local OpenAI-compatible GET /v1/models and POST /v1/chat/completions, streaming SSE/non-stream and validated tool schemas/tool-call fragments. Tokens are individual, project and lane scoped. The worker predicts tool calls; actual agent tools/edits run on the caller machine under its approval settings. Sender is responsible for ensuring tool schemas, prompts and tool results contain only authorized project context. This app never synchronizes a repository, reads arbitrary local files, or runs caller-provided shell commands.
-
-Merge the included opencode.example.json only into the approved project's OpenCode configuration, preserve existing providers, use the corresponding individual secret environment variable QWEN_POOL_CALLER_KEY. Do not commit raw tokens. Keep the parent orchestrator on its own approved endpoint (e.g. independently qualified larger local model); the worker pool is a separate provider. T3 v0.1.18 supports project-specific OpenCode models; refresh provider status after adding only the intended worker provider and test a synthetic task. Select Auto, Bulk text proposals, or Critical according to verified contract. Bulk template disables tools until owner and parent verify capability; enable only the required verified model alias. Runtime version differences may require changes.
-
-- T3 exact version docs: https://github.com/pingdotgg/t3code/blob/v0.1.18/docs/user/providers-opencode.md
-- OpenCode custom models/providers: https://opencode.ai/docs/providers and https://opencode.ai/docs/models/
-
-Live installed T3/OpenCode integration not demonstrated by simulated API fixture. Browser chat is text only; no file/image parsing or chat synchronization across devices. Reuse the caller's logical coding session for related tasks; optional best-effort session affinity (not a KV cache or machine pinning promise).
-
-### Connect any compatible coding harness
-
-In the authenticated caller dashboard, expand **Connect a coding harness** to copy its exact base URL. Use your own caller token as the OpenAI-compatible API key and choose an authorized model ID. A typical local tunnel uses base URL http://127.0.0.1:8765/v1. Never forward the coordinator owner or worker owner ports. The caller gateway supports standard chat completions, not the Responses API. No real project content should be submitted until both host and coordinator grant the project and caller permission.
-
-Use the following in a terminal, after setting QWEN_POOL_CALLER_KEY securely in its environment. These example commands use synthetic data only:
-
-    # Linux or Bash
-    printf 'header = "Authorization: Bearer %s"\n' "$QWEN_POOL_CALLER_KEY" | curl --config - --fail-with-body http://127.0.0.1:8765/v1/models
-    # Windows PowerShell (secret already present in environment)
-    Invoke-RestMethod -Uri http://127.0.0.1:8765/v1/models -Headers @{Authorization="Bearer $env:QWEN_POOL_CALLER_KEY"}
-
-Choose an ID returned by /v1/models (the list is filtered to the token's own permissions). Do not paste the bearer into source or commit it. Clients may optionally supply pool_session_id as an opaque 16–64 character ASCII letter/digit/underscore/hyphen identifier (never put prompt text or credentials in it). Each successful request can remember a suitable worker for up to 180 seconds within the same authenticated caller/project/grant epoch/model scope. It is bounded to 1,024 in-memory salted-hash entries, not persisted or forwarded to the backend, and does not override capacity, authorization, quality, queue or ETA. Fallback is normal when the prior worker is busy/offline or materially slower; it does not guarantee model cache reuse. The browser uses a new random session ID per new chat. Use synthetic smoke first and confirm host approval, correct response and audit entry; then use your harness's existing per-project tool approvals. The included OpenCode configuration is a mergeable example, not a claim that every OpenAI SDK or coding harness is supported.
-
-## Easier onboarding
-
-**Caller / coding harness:** after signing in with your individual caller token, expand **Connect a coding harness**. Copy or download the token-free OpenCode V2 provider fragment generated from your own authorized available model aliases. The fragment never includes the bearer. Review and merge it manually into the explicitly selected project's existing `opencode.json`; do not replace unrelated settings. No installer or global config changes are made. If no approved models are online, go online with the worker owner and export again. The existing enforcement still checks owner consent and request limits. A model's advertised limits are not a guarantee that a specific worker meets every capability.
-
-For a one-shot local OpenCode process with your own token, use an interactive terminal in the intended project:
-
-    qwenpool launch-harness --program /absolute/path/to/trusted/opencode -- run --model qwenpool/auto
-    qwenpool.exe launch-harness --program "C:\path\to\trusted\opencode.exe" -- run --model qwenpool/auto
-
-Source equivalent: python entry.py launch-harness with the same arguments. Add --dry-run **before** -- to preview without reading a token or running the child. Check the exact model ID and command from your approved harness. Type LAUNCH to approve the process, then enter your bearer using hidden terminal input. The token is assigned only to that child process's environment as QWEN_POOL_CALLER_KEY; it is not placed in argv, exported JSON, URL, or persisted by Qwen Pool. A trusted child and its descendants can read their environment and may have their own logging; this is not an OS key vault. Windows requires a real native .exe, not .cmd/.bat. For T3, launching from the Start menu may not inherit this child environment and an already-running T3 process does not inherit variables from another process. Use its approved native credential mechanism or deliberately launch a trusted compatible executable; actual T3 integration still needs a synthetic test. Do not put a bearer into config, shell history, shared files or source.
-
-**Worker pairing wizard:** the optional public-only enrollment exchange reduces retyping, not approval. Generate a new dedicated SSH ed25519 key (never reuse a personal/admin identity). On Linux, after creating an owner-only 0700 Qwen Pool application directory, the approved local helper can create a fresh dedicated subdirectory and key using the verified root-owned system OpenSSH generator. First add --dry-run to validate without writing; then explicitly approve GENERATE. Example: qwenpool generate-key --directory /absolute/private/QwenPool/new-peer-key . It creates a 0700 directory and verifies the unencrypted private key is 0600; only public key and fingerprint are displayed, along with the private key's **local path**. An unencrypted dedicated key is for unattended restricted access only; protect it and never share it. On Windows automatic generation fails closed until native ACL checks are verified; use the official Windows OpenSSH ssh-keygen for a newly selected private dedicated folder, verify its ACL independently, and never weaken an existing key. The enrollment helper reads only the explicitly named .pub file. Example commands (source: python entry.py enroll; frozen: qwenpool enroll):
-
-    qwenpool enroll request --coordinator-ip 192.168.1.10 --coordinator-public-key PATH_TO_DEDICATED_PUBLIC_KEY --projects fixture --output request.json
-
-Send request.json to the worker owner privately. The request expires after 15 minutes, lists the approved source IP/projects, and contains only a public key/nonce/timestamps. The worker owner independently compares the coordinator public-key SHA256 out of band, then:
-
-    qwenpool enroll respond --request request.json --host 192.168.1.20 --username qwenworker --host-public-key PATH_TO_HOST_PUBLIC_KEY --verified-coordinator-fingerprint SHA256:INDEPENDENT_VALUE --output response.json
-
-Use the actual private IP, dedicated account, port and state path. Review printed projects, IP, and approved public key, type APPROVE only after verification and permission review. The helper prints the proposed restricted authorized_keys entry but **does not install it** or modify any system service. Apply it only under the dedicated non-admin account and verify restricted relay behavior separately. Share only the public response and separately communicate the verified host fingerprint.
-
-    qwenpool enroll prefill --request request.json --response response.json --verified-fingerprint SHA256:INDEPENDENT_HOST_VALUE --output prefill.json
-
-The response must match the same unexpired request and independent host pin. Prefill carries its expiration and request nonce, checked again by the coordinator when registering. A local per-coordinator-process request-ID reuse guard only blocks reuse within that process until expiry; it is not signed, durable, or a revocable/one-time invitation. A public unsigned document is replayable/tamperable before expiry, and manual pairing separately requires owner consent and verified host pin. The response is an unsigned public document, not an authenticated trust assertion; approval and out-of-band checks are required. Paste prefill.json into the coordinator owner dashboard's pairing form. This fills public nonsecret fields only; it deliberately clears the identity path, fingerprint confirmation and owner consent. Review all fields, independently match the host fingerprint again, choose the existing dedicated local private key path and explicitly confirm before pressing Add Worker. No file contains private keys, caller tokens, or any proof that a host is trustworthy. Never share an administrative or personal SSH key. This workflow does not create accounts, start daemons, open firewall ports, grant SSH access, contact a peer, or auto-register a worker.
-
-## Reproducible native build
-
-See THIRD_PARTY_NOTICES.md and build_wheels.lock.json. With trusted native CPython 3.11/3.12 x86-64, explicitly fetch official locked build wheels for the corresponding OS (Linux or Windows) using python fetch_wheels.py --platform linux-x86_64 or --platform windows-x86_64. HTTPS redirects are refused; downloads must stay at the exact locked files.pythonhosted.org URL, and exact size/SHA256 is checked against pinned version metadata; this checks integrity, not independently signed publisher provenance. Then run python build_native.py --build-root PATH_TO_FRESH_BUILD_DIRECTORY . Builds offline in isolated virtual environment, one-dir, no UPX or elevation, no OS cross compile. It collects exact corresponding source and license notices. Build on intended native OS; archive includes executable, internal assets and source. Recheck dependency licenses/build notices before distribution. For source quickstart no build tools or third-party Python packages required.
-
-## Security boundaries and validation
-
-No formal security certification. This is a small private trusted-coordinator MVP; one worker should authorize one trusted coordinator key/domain, not mutually distrustful coordinators. Peer's legal identity is not independently authenticated by worker; the local owner reviews the paired coordinator's named grant metadata. No public app/service is running. No cross-device real hardware, actual user's local files, friends, credentials or T3 installation were accessed during development. Synthetic tests cover scope/auth, caller rotation, host metadata privacy, revocation, heterogeneous scheduling/queue/heartbeat/failure, total deadline and actual restricted loopback SSH. See TEST_REPORT.md and CHECKLIST_DISPOSITION.md. The optional browser smoke requires installed Chromium; visual validation remains separate. The native Linux candidate passed independent executable console quickstart including demo-model, coordinator, worker, SSE, consent and restricted relay entrypoint. Native Windows and real cross-device tests remain pending.
-
-Model engine is trusted local software chosen by owner; engine logs, model weights/license and exact token enforcement are its own. App normalizes output caps and checks context estimates but does not claim OS GPU/memory resource enforcement. A trusted peer sees submitted text, including tool context. Avoid secrets, unauthorized private school/work data, and any unapproved project sharing. A folder label is not a sandbox. Output is untrusted data; do not accept model text as authorization. Private model API settings/local RPC secret are account-local config, not telemetry; protect your OS account. No credential in app audit or public source package.
-
-## License and corresponding source
-
-Copyright/maintainer: Ace6Rings (AI-assisted development). Original application, source and authored docs are **AGPL-3.0-only**; complete canonical text in LICENSE. Under AGPL-3.0, if you modify the program and let users interact with it remotely, provide the corresponding modified program source to those network users as required by the license. Complete app source and reproducible build recipe accompany native releases. The license applies to the program, not private caller keys, prompts, host identity/config, logs or model weights; third-party components retain their own licenses. Strict JSON templates and checksum files omit comments deliberately; authored files carry SPDX and author headers in appropriate syntax. No invented public repository address is assumed.
-
-The candidate includes a read-only synthetic GitHub Actions matrix for Linux/Windows Python 3.11/3.12, pinned official checkout/setup-python actions, no live model or peer credentials, no automatic release/publish. It has not yet run on GitHub or a native Windows target. Verification commands:
-
-    python -m unittest -v test_pool test_fleet test_security_013 test_onboarding_014 test_swarm_014
-    python ssh_fixture.py
-
-Real OpenSSH isolated fixture uses throwaway local keys; it does not enable or edit the host SSH service.
-
-
-### OS and loopback hardening (candidate; native test gate)
-
-The app deliberately rejects unverified state directories and files rather than
-altering their permissions. Linux requires current-account-only state/pin/key
-paths, owner-private leaf directories, and non-shared writable ancestors
-(sticky system temporary directories are permitted). Windows requires local
-NTFS persistent ACLs with an owner matching the current account; the candidate
-native checker permits basic allow entries only for that account, SYSTEM and
-Administrators, checks the parent as well as the leaf, rejects ambiguous ACLs
-and reparse points, and does not modify ACLs. Do not place state in shared,
-sync, network, or elevated account folders. **Native Windows checks and
-exclusive socket binding still require disposable Windows validation** before
-a native release; automatic Windows key generation remains disabled. Arbitrary
-local same-account processes, administrators and the operating system remain
-trusted. A PIN or bearer is not an OS user boundary.
-
-System SSH and ssh-keygen on Linux require a root-owned, non-writable
-executable and chain to the resolved path; safe distro symlinks can resolve
-to an ordinary executable, but UID-remapped containers intentionally fail
-closed. Windows uses the system OpenSSH path; its publisher signature and
-remote restrictions must be verified natively. Secret state writes use
-bounded retry only for Windows sharing/lock violations; a failed audit pauses
-the worker, preserves pending metadata in memory, and suppresses unreleased
-result/events. A corrupt existing audit is preserved until explicit Clear.
-The app retains metadata under the local retention policy; prompts, tool
-context and results are transient application memory, not guaranteed secure
-erasure, and the configured model/runtime or operating system may independently
-log, cache or page data. Caller identity/label is asserted by the paired,
-trusted coordinator, not cryptographically established as an individual's
-legal identity.
-
-The three role listeners remain 127.0.0.1-only. Public CLI ports are 1–65535;
-coordinator admin and caller ports must differ. Windows sets
-SO_EXCLUSIVEADDRUSE before bind. Each request has a five-second absolute header
-deadline and, after authentication, a 15-second body deadline; no keepalive,
-chunked request body or Expect/100-continue negotiation. Content-Length must
-be bounded decimal digits. Repeated wrong credentials receive a bounded
-failure-response throttle, without locking out valid credentials from the
-same loopback address. Connection caps and short deadlines mitigate slow
-local clients, not a malicious local transport flood; never expose these
-listeners directly to the public Internet.
-
-Official Windows API references: https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getnamedsecurityinfow and https://learn.microsoft.com/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse .
-
-</details>
+# QwenPool
+
+A small, private inference pool for friends: contribute an approved local model,
+use an approved shared model in chat or a compatible text API, and let a
+coordinator choose a compatible worker. No model weights are combined across PCs.
+
+**Private preview, not a production release.** Use the same independently
+verified package on every participating computer. Native Windows and Linux
+testing has been completed in controlled environments; fresh-machine setup and
+authorized real cross-device networking are still release gates. Do not deploy
+this preview as a public service or use it for sensitive work.
+
+## Quick start
+
+Read the [current setup guide](QUICKSTART-PREVIEW.md), including the first-use
+synthetic test and troubleshooting steps.
+
+1. Keep the entire verified Windows applet directory together and run
+   `qwenpool.exe` using a normal account, or run the verified Linux AppImage on a
+   compatible machine. The portable source alternative is `python applet.py`
+   with a supported local Python and Tk installation. Do not use a historical
+   executable with these instructions.
+2. Choose **Start here / setup help**. The role-specific diagnostic checks
+   readiness without modifying network or system settings.
+3. On the approved private Tailscale network, the owner opens **Coordinator →
+   Open coordinated owner**. Start with the local synthetic demo and approve
+   each participant's actual role. Joining the tailnet does not grant access.
+4. A contributor opens **Host a model → Open coordinated host**, checks and
+   approves the exact coordinator, and starts the synthetic demo first. The
+   owner must approve the Host role. Review the initial request manually.
+5. A caller opens **Use a model → Open coordinated caller**, approves the exact
+   coordinator, and receives Caller role approval. Start the caller's
+   loopback API, issue a short-lived scoped key or paste an authorized key,
+   and choose **Use key in chat**. Keep the bearer private.
+
+The coordinator and serving host can read submitted prompts. Only use trusted
+devices and trusted participants. Keep authentication, inference and admin
+interfaces private. Never publish the preview through a public listener,
+Tailscale Funnel, or an unrestricted firewall rule.
+
+## What the coordinated preview supports
+
+- **Deterministic fleet routing:** explicit model aliases are honored; auto
+  chooses a currently eligible real model ahead of a simulation. A busy real
+  fleet is not replaced with demo output. One active slot per host; bounded
+  pre-dispatch eligibility window (five seconds, 32 queued globally, four per key).
+  Fresh caller and host proofs precede dispatch; proof latency can exceed the
+  window, in which case no submission starts. Five seconds is not an
+  end-to-end latency guarantee.
+  Competing keys share opportunities and scarce exact-model capacity is
+  preserved where possible. A lost or ambiguous submission is never silently
+  replayed.
+- **Access controls:** coordinator-authenticated role grants, short-lived
+  revocable bearer credentials and bounded request/token limits. Selecting
+  the auto alias permits flexible model selection within the approved fleet;
+  use only explicit aliases if a key must be restricted to those aliases.
+  No anonymous issuance or automatic approval for tailnet membership.
+- **Local chat and API:** use built-in bounded in-memory chat or connect an
+  existing text-only client to its local adapter. The current API supports
+  model discovery and chat completions, ordinary replies and buffered SSE.
+  Tool calling, vision, structured output and the Responses API are not
+  enabled in this candidate. The mobile browser is a separate disabled-by-
+  default preview; real approved-device transport and TLS are still required.
+- **Usage visibility:** coordinator key origin alias, age, active/completed
+  requests, actual worker-reported token counts and errors. No prompt, response
+  or plaintext bearer is retained in coordinator accounting. Hosts control
+  review and can revoke permission. Runtime logging is a separate concern.
+- **Managed hosting:** the guarded verified CPU connection-test profile can
+  load on an approved demand, reuse its own warm process and unload after
+  verified idle. Users may choose safe local admission thresholds, schedules
+  and token budgets. These are not operating-system hard utilization caps.
+  GPU/VRAM sensor thresholds fail closed when an adapter is unqualified.
+- **Guarded setup:** deterministic hardware-fit recommendations are not
+  benchmark results. The Windows automated pilot is specifically the pinned
+  llama.cpp CPU runtime and SmolLM2 135M connection-test model. Swift/Basalt,
+  Glimmer and KiCad recommendations require individual runtime qualification.
+  Downloads and start-at-login are explicit opt-ins. Login only opens the
+  applet; it does not grant permissions, share or load a model.
+
+See the [setup guide](QUICKSTART-PREVIEW.md) for the exact workflow, resource
+settings, verified CPU artifacts, local API restrictions and recovery steps.
+The [test report](TEST_REPORT.md) describes controlled validation and its
+limitations. The [license](LICENSE) is AGPL-3.0-only.
+
+## Build and verify from source
+
+Use a compatible verified Python 3.11 or 3.12 and the exact pinned wheelhouse.
+The build scripts refuse missing or mismatched artifacts. For example:
+
+```sh
+python -B -m unittest discover -p 'test_*.py'
+python build_applet.py --out NEW_BUILD_DIRECTORY --wheelhouse VERIFIED_WHEELHOUSE
+```
+
+For a Linux AppImage, use the checked native bundle and verified AppImage tools
+as described by `python build_appimage.py --help`. The packages are unsigned;
+do not bypass OS trust controls on the basis of a filename alone.
+
+### Optional repeatable unsigned builds (same environment)
+
+Pin the exact source revision, CPython build, wheelhouse, operating system
+libraries and tools. Use the same explicit epoch and environment on each
+fresh build. For Linux, from this source directory (replace the artifact
+paths with your verified local directories):
+
+```sh
+export PYTHONHASHSEED=1 SOURCE_DATE_EPOCH=1798761600 TZ=UTC LC_ALL=C.UTF-8
+python -B build_applet.py --out ../native-linux-a --wheelhouse /absolute/verified/wheelhouse
+python -B build_applet.py --out ../native-linux-b --wheelhouse /absolute/verified/wheelhouse
+python -B build_appimage.py --native-bundle ../native-linux-a/dist/qwenpool --tool-dir /absolute/verified/appimage-tools --build-root ../appimage-a --source-date-epoch "$SOURCE_DATE_EPOCH"
+python -B build_appimage.py --native-bundle ../native-linux-b/dist/qwenpool --tool-dir /absolute/verified/appimage-tools --build-root ../appimage-b --source-date-epoch "$SOURCE_DATE_EPOCH"
+cmp ../appimage-a/QwenPool-x86_64.AppImage ../appimage-b/QwenPool-x86_64.AppImage
+sha256sum ../appimage-{a,b}/QwenPool-x86_64.AppImage
+```
+
+Use an existing, trusted build parent and fresh sibling output directories,
+never an input source, wheelhouse, tool directory or native bundle. The
+explicit AppImage epoch is optional; without it, the ordinary recipe is
+unchanged. The fixed-epoch mode normalizes only generated AppDir timestamps,
+checks the embedded filesystem epoch, and retains all original verification.
+
+Windows PowerShell equivalents for two native builds (same CPython and
+verified Windows wheelhouse):
+
+```powershell
+$env:PYTHONHASHSEED = '1'
+$env:SOURCE_DATE_EPOCH = '1798761600'
+$env:TZ = 'UTC'
+$env:LC_ALL = 'C.UTF-8'
+python -B build_applet.py --out ..\native-windows-a --wheelhouse C:\absolute\verified\wheelhouse
+python -B build_applet.py --out ..\native-windows-b --wheelhouse C:\absolute\verified\wheelhouse
+Compare-Object (Get-Content ..\native-windows-a\dist\qwenpool\SHA256SUMS.txt) (Get-Content ..\native-windows-b\dist\qwenpool\SHA256SUMS.txt)
+Get-FileHash ..\native-windows-a\dist\qwenpool\qwenpool.exe, ..\native-windows-b\dist\qwenpool\qwenpool.exe -Algorithm SHA256
+```
+
+Compare the full checked bundle manifests, including the corresponding
+source, and independently verify files against the manifests, not just the
+executables. On the preceding AT source snapshot, two controlled same-
+environment native builds matched all 1,187 Windows files and 432 Linux files;
+a separate fixed-epoch Linux AppImage experiment produced identical image
+bytes. These are same-environment checks, not proof of reproducibility
+across different computers, CPython/Tcl/Tk versions or toolchains. Packages
+remain unsigned; reproducibility and SHA-256 do not provide Authenticode or
+replace publisher signature, native startup, or security qualification.
+
+Older release instructions and legacy direct/SSH demonstrations are historical
+and not interchangeable with the coordinated preview. The legacy direct
+panel is available only with the explicit developer flag `--legacy-preview`;
+automatic reconnect and broad same-tailnet access are disabled. Use the
+current guide, not old screenshots or setup commands.
+
+## Reporting problems
+
+Include your role, exact build identifier, the setup step and sanitized
+diagnostic category. Do not publish credentials, device IDs, IPs, prompts,
+responses, raw logs or private model paths.

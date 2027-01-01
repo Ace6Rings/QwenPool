@@ -69,9 +69,8 @@ class Devices:
         win.rowconfigure(2, weight=1)
         self.role = tk.StringVar(value=role)
         self.real = tk.BooleanVar()
-        self.auto_approve_var = tk.BooleanVar(value=True)
+        self.auto_approve_var = tk.BooleanVar(value=False)
         self.auto_approve_event = threading.Event()
-        self.auto_approve_event.set()
         self.all_hosts = tk.BooleanVar(value=False)
         self.own = self.store = self.stop = self.thread = None
         self.devices, self.active = {}, None
@@ -156,7 +155,7 @@ class Devices:
         self.block.pack(side='left', padx=5)
         self.forget = self.button(row, 'Revoke', lambda: self.decide('revoke'), PALE, ALERT)
         self.forget.pack(side='right')
-        tk.Label(left, text='Same-tailnet devices can connect directly without manual approval. Use Deny or Revoke to block a device.',
+        tk.Label(left, text='Select and approve the exact coordinator device ID before connecting. Use Deny or Revoke to stop access.',
                  bg=WHITE, fg=MUTED, justify='left', wraplength=int(265 * self.scale),
                  font=('Segoe UI', 9)).pack(anchor='w', pady=(10, 5))
         links = tk.Frame(left, bg=WHITE)
@@ -435,14 +434,14 @@ class Devices:
             self.auto_approve_chk.pack(side='left', padx=(6, 0))
             self.allow.pack(side='left')
             self.deny.pack(side='right')
-            self.display('One-click hosting', 'Select a coordinator on the left and click Start hosting.\nNo approvals required inside your tailnet. Incoming prompts are auto-approved by default (untick Auto-approve prompts for manual review).', True)
+            self.display('One-click hosting', 'Approve the exact coordinator on the left, then click Start hosting. Incoming prompts require review by default.', True)
         else:
             self.steps_bar.pack(before=self.actions, fill='x', pady=(0, 8))
             self.tools.pack(before=self.log, fill='x', pady=(0, 8))
             self.send_btn.pack(side='right')
             self.input.pack(side='left', fill='x', expand=True, padx=(0, 8), ipady=4)
             self.sync_host_picker()
-            self.display('Getting started', '1. Select your coordinator on the left (same-tailnet devices need no approval).\n2. Click Connect to chat on one or more hosts, or generate API keys for a 3rd-party app.\n\nUse Deny/Revoke anytime to block a device. Both coordinator and selected host can read your prompts.', True)
+            self.display('Getting started', '1. Select and approve your coordinator on the left.\n2. Click Connect to chat on one or more hosts, or generate API keys for a 3rd-party app.\n\nUse Deny/Revoke anytime to block a device. Both coordinator and selected host can read your prompts.', True)
         self.input_access()
         self.selected()
         def work():
@@ -517,7 +516,7 @@ class Devices:
         self.enabled(self.block, online and not denied and not running)
         self.enabled(self.end, running and not self.stop.is_set())
         self.enabled(self.forget, (saved or (online and not denied)) and (not running or not self.stop.is_set()))
-        self.enabled(self.launch, online and not denied and not running and not self.scanning)
+        self.enabled(self.launch, online and saved and not denied and not running and not self.scanning)
         for control in [self.refresh, self.model, *self.roles]:
             self.enabled(control, not running and not self.scanning)
         self.enabled(self.auto_approve_chk, True)
@@ -529,12 +528,12 @@ class Devices:
                 if not online:
                     self.display(peer['name'] + ' is offline',
                                  'Wait until the coordinator is running and online on Tailscale, then click Refresh.', True)
-                elif denied:
-                    self.display(peer['name'] + ' is denied',
+                elif denied or not saved:
+                    self.display(peer['name'] + ' needs approval',
                                  'Click Approve & remember if you want to allow this coordinator again.', True)
                 else:
                     self.display('Ready to connect to ' + peer['name'],
-                                 f"Address: {peer['ip']}\nDevice ID: {peer['id']}\n\nSame-tailnet devices do not require manual approval.\nClick Connect to load available hosts, chat, or generate API keys.", True)
+                                 f"Address: {peer['ip']}\nDevice ID: {peer['id']}\n\nThis exact coordinator is approved locally; it must also approve this PC.\nClick Connect to load available hosts, chat, or generate API keys.", True)
 
     def decide(self, action):
         key = self.tree.selection()[0]
@@ -570,7 +569,7 @@ class Devices:
             return
         key = self.tree.selection()[0]
         peer, online, saved, denied = self.devices[key]
-        if not online or denied:
+        if not online or denied or not saved:
             return
         role = self.role.get()
         real = role == 'host' and self.real.get()
@@ -587,7 +586,7 @@ class Devices:
         self.display(peer['name'], 'Complete setup in the terminal.' if real else ('Starting hosting...' if role == 'host' else 'Connecting and loading swarm hosts...'), True)
         self.status.set('Starting session...')
         self.thread = threading.Thread(target=device_link.start, daemon=True,
-            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers, True,
+            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers, False,
                   self.auto_approve_event if role == 'host' else None))
         self.selected()
         self.thread.start()

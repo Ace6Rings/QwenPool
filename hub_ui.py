@@ -20,8 +20,9 @@ ROLES = {'host': 'Host', 'user': 'Caller'}
 
 class Directory:
     """Cache only live identities briefly. Check the on-disk decision for every operation."""
-    def __init__(self, allow_tailnet=True):
-        self.own, self.peers = identity.snapshot()
+    def __init__(self, allow_tailnet=False, *, snapshot=None):
+        self.snapshot=snapshot or identity.snapshot
+        self.own, self.peers = self.snapshot()
         identity.require_owner(self.own)
         self.store = identity.Store()
         self.allow_tailnet = allow_tailnet
@@ -39,7 +40,7 @@ class Directory:
         with self.lock:
             if fresh or time.monotonic() >= self.until:
                 self.until = 0
-                current, peers = identity.snapshot()
+                current, peers = self.snapshot()
                 if not device_link.matches(self.own, current):
                     raise RuntimeError('Coordinator identity changed. Restart the coordinator.')
                 identity.require_owner(current)
@@ -119,18 +120,20 @@ class Dashboard:
         panel.pack(fill='both', expand=True, padx=14, pady=12)
         tk.Label(panel, textvariable=self.status, bg=WHITE, fg=ACCENT,
                  font=('Segoe UI', 11, 'bold')).pack(anchor='w')
-        tk.Label(panel, text='Same-tailnet devices can connect automatically unless denied or revoked. Coordinator console stays local and secured.',
+        tk.Label(panel, text='Explicit device approvals are required by default. Coordinator console stays local.',
                  bg=WHITE, fg=MUTED).pack(anchor='w', pady=(2, 6))
-        self.tailnet_var = tk.BooleanVar(value=True)
+        self.tailnet_var = tk.BooleanVar(value=False)
         def toggle_tailnet():
             directory = getattr(self, 'directory', None)
             if directory is not None:
-                directory.allow_tailnet = self.tailnet_var.get()
-                self.record('Same-tailnet auto-allow: ' + ('ON (no approval needed)' if directory.allow_tailnet else 'OFF (explicit approval required)'))
+                self.tailnet_var.set(False)
+                directory.allow_tailnet = False
+                self.record('Explicit approval required.')
                 if not self.busy:
                     self.action('Refresh')
-        ttk.Checkbutton(panel, text='Allow same-tailnet devices without approval (block with Deny/Revoke)',
-                        variable=self.tailnet_var, command=toggle_tailnet).pack(anchor='w', pady=(0, 6))
+        self.tailnet_checkbox=ttk.Checkbutton(panel, text='Automatic same-tailnet access disabled',
+                        variable=self.tailnet_var, command=toggle_tailnet,state='disabled')
+        self.tailnet_checkbox.pack(anchor='w', pady=(0, 6))
         self.swarm_var = tk.StringVar(value='Swarm hosts: 0 / 64 online')
         tk.Label(panel, textvariable=self.swarm_var, bg=PALE, fg=NAVY, anchor='w',
                  font=('Segoe UI', 9, 'bold'), padx=8, pady=4).pack(fill='x', pady=(0, 8))
@@ -174,7 +177,7 @@ class Dashboard:
 
     def run(self):
         try:
-            self.directory = Directory(allow_tailnet=self.tailnet_var.get())
+            self.directory = Directory(allow_tailnet=False)
             def authorize(ip, role):
                 if not self.stop.is_set():
                     return self.directory.authorize(ip, role)

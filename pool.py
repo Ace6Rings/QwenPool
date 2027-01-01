@@ -381,9 +381,9 @@ def request_loopback(port,kind,token,payload,timeout=10):
         return data
     finally: c.close()
 
-def bounded_ssh(argv,raw,timeout=10,max_stdout=MAX_RESULT+MAX_REQUEST,max_stderr=65536):
+def bounded_ssh(argv,raw,timeout=10,max_stdout=MAX_RESULT+MAX_REQUEST,max_stderr=65536,*,env=None):
     """Bound untrusted child pipes while the owned process is still running."""
-    p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,env=env,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     out=bytearray();err=bytearray();overflow=threading.Event();io_failed=threading.Event()
     def reader(pipe,buf,cap):
         try:
@@ -2203,6 +2203,7 @@ class Handler(BaseHTTPRequestHandler):
         o=self.headers.get("Origin")
         return o is None or o in {"http://127.0.0.1:"+str(self.server.server_port),"http://localhost:"+str(self.server.server_port)}
     def read_body(self):
+        self._body_read=True
         if self.headers.get("Transfer-Encoding") is not None:raise PoolError("Transfer encoding unsupported")
         value=self.headers.get("Content-Length","")
         if not re.fullmatch(r"[0-9]{1,8}",value):raise PoolError("Content-Length must be decimal digits")
@@ -2213,6 +2214,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:self.stop_request_timer();self.connection.settimeout(60)
         if len(raw)!=n:raise PoolError("Incomplete request")
         return from_json(raw)
+    def discard_small_rejected_body(self):
+        # Only after sending a denial. Avoid a Windows unread-body TCP reset
+        # swallowing a small legitimate client's 401. Never parse or admit
+        # bytes, wait for a large body, or extend the unauthenticated deadline.
+        if getattr(self,"_body_read",False) or not self.headers_valid() or self.headers.get("Transfer-Encoding") is not None:return
+        value=self.headers.get("Content-Length","")
+        if not re.fullmatch(r"[0-9]{1,4}",value):return
+        n=int(value)
+        if not 1<=n<=4096:return
+        self.connection.settimeout(.05);self.arm_request_timer(.1)
+        try:self.rfile.read(n)
+        except (OSError,ValueError):pass
+        finally:self.stop_request_timer()
     def bounded_write(self,writer,seconds=5.0):
         # Wall-clock watchdog on an owned duplicate, not just a socket
         # inactivity timeout. No broad/global state lock is added here.
@@ -2374,7 +2388,10 @@ class Handler(BaseHTTPRequestHandler):
                 # run_job owns the sole authorized gated terminal error write.
                 # Never synthesize an extra DONE after cancellation/revocation.
                 self.close_connection=True
-            else:self.error_response(e,mode)
+            else:
+                self.error_response(e,mode)
+                if isinstance(e,PoolError) and e.status in (401,429):
+                    self.discard_small_rejected_body()
 
 def relay(args):
     root=Path(args.state).expanduser().resolve()

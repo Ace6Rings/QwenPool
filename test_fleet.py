@@ -149,7 +149,8 @@ class FleetSuite(unittest.TestCase):
         self.assertEqual(f.workers["broken"].status()["state"],"paused")
         f.c.ping(f.nodes["broken"]);f.job("auto","fallback-next",max_tokens=16);self.assertEqual(f.got("fallback-next")[0],"fallback")
         f.workers["broken"].resume({"session":True,"minutes":1,"approve_all":True});f.c.ping(f.nodes["broken"])
-        f.job("auto","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
+        # Explicit recovery check, independent of measured latency from the fallback call.
+        f.job("broken","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
         n.local_rpc=original;f.c.ping(n)
         wait(lambda: f.c.status(n)=="online")
         # Route explicitly to the newly restored host. Other peers have live

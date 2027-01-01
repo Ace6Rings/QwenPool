@@ -50,6 +50,8 @@ class SessionTest(unittest.TestCase):
             db.return_value.denied.return_value = False
             db.return_value.trusted.return_value = False
             directory = hub_ui.Directory()
+            self.assertIsNone(directory.authorize('100.64.0.2', 'user'))
+            directory.allow_tailnet = True
             self.assertEqual(directory.authorize('100.64.0.2', 'user'), 'b')
             self.assertEqual(directory.authorize('100.64.0.2', 'host'), 'b')
             self.assertEqual(directory.display_name('100.64.0.2', 'host'), 'PeerPC')

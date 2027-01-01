@@ -69,11 +69,11 @@ $statusItem = $menu.Items.Add('QwenPool - Idle')
 $statusItem.Enabled = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void](Add-Item 'Open QwenPool' 'show')
-[void](Add-Item 'Start / Stop Session' 'toggle')
-[void](Add-Item 'Restart Session' 'restart')
+[void](Add-Item 'Open selected role' 'toggle')
+[void](Add-Item 'Restart legacy session' 'restart')
 [void](Add-Item 'API Keys & Swarm Proxy' 'apikeys')
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$autoItem = Add-Item 'Auto-Reconnect: ON' 'toggle_auto'
+$autoItem = Add-Item 'Managed host recovery settings' 'toggle_auto'
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void](Add-Item 'Quit' 'quit')
 
@@ -115,7 +115,7 @@ $timer.Add_Tick({
                 $statusItem.Text = [string]$data.tooltip
             }
             if ($data.cmd -eq 'auto') {
-                $autoItem.Text = if ($data.enabled) { 'Auto-Reconnect: ON' } else { 'Auto-Reconnect: OFF' }
+                $autoItem.Text = if ($data.enabled) { 'Managed host recovery settings' } else { 'Managed host recovery settings' }
             }
             if ($data.cmd -eq 'notify') {
                 $tray.ShowBalloonTip(2500, [string]$data.title, [string]$data.body, [System.Windows.Forms.ToolTipIcon]::Info)
@@ -265,15 +265,15 @@ class LinuxTray:
             menu.append(Gtk.SeparatorMenuItem())
             for label, action in [
                 ('Open QwenPool', 'show'),
-                ('Start / Stop Session', 'toggle'),
-                ('Restart Session', 'restart'),
+                ('Open selected role', 'toggle'),
+                ('Restart legacy session', 'restart'),
                 ('API Keys & Swarm Proxy', 'apikeys'),
             ]:
                 item = Gtk.MenuItem(label=label)
                 item.connect('activate', lambda _w, a=action: self.on_action(a))
                 menu.append(item)
             menu.append(Gtk.SeparatorMenuItem())
-            self._auto_item = Gtk.MenuItem(label='Auto-Reconnect: ON')
+            self._auto_item = Gtk.MenuItem(label='Managed host recovery settings')
             self._auto_item.connect('activate', lambda _w: self.on_action('toggle_auto'))
             menu.append(self._auto_item)
             menu.append(Gtk.SeparatorMenuItem())
@@ -313,7 +313,7 @@ class LinuxTray:
     def set_auto_reconnect(self, enabled):
         if not self.available:
             return
-        label = 'Auto-Reconnect: ON' if enabled else 'Auto-Reconnect: OFF'
+        label = 'Managed host recovery settings' if enabled else 'Managed host recovery settings'
         self._glib.idle_add(lambda: (self._auto_item.set_label(label), False)[1])
 
     def notify(self, title, body):

@@ -89,18 +89,75 @@ class DirectSwarmTests(unittest.TestCase):
             return {'reply': 'direct-ok'}
 
         with patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
-             patch.object(wire, '_local', side_effect=fake_local):
-            with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0) as (port, model):
+             patch.object(wire, '_local', side_effect=fake_local), \
+             patch.object(direct_swarm.identity, 'snapshot', return_value=(own, [])):
+            with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0,self_ticket='b'*64) as (port, model):
                 self.assertEqual(model, 'qwenpool/demo')
-                routes = direct_swarm.discover_direct(own, [], port=port, include_self=True)
+                routes = direct_swarm.discover_direct(own, [], port=port, include_self=True,self_ticket='b'*64)
                 self.assertEqual(len(routes), 1)
-                mid, (rmodel, ip, rport, busy) = next(iter(routes.items()))
+                mid, (rmodel, ip, rport, busy, peer) = next(iter(routes.items()))
                 self.assertFalse(busy)
                 reply = direct_swarm.complete_direct(
-                    own['ip'], ip, rmodel, [{'role': 'user', 'content': 'ping'}], stop, port=rport
+                    own, peer, rmodel, [{'role': 'user', 'content': 'ping'}], stop, port=rport,self_ticket='b'*64
                 )
                 self.assertEqual(reply, 'direct-ok')
                 stop.set()
+
+
+
+
+class CoordinatedDefaultTests(unittest.TestCase):
+    def test_default_role_routes_never_start_legacy_supervisor(self):
+        import applet
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        view=SimpleNamespace(legacy_preview=False,own={'id':'fixture'},_coordinated_open=lambda _r:False,
+            status_var=Mock(),open_coordinated_caller=Mock(),open_coordinated_host=Mock(),open_coordinated_owner=Mock(),
+            supervisors={'user':Mock(),'host':Mock(),'coordinator':Mock()})
+        for role,method in (('user',view.open_coordinated_caller),('host',view.open_coordinated_host),('coordinator',view.open_coordinated_owner)):
+            view.active_role=role;applet.QwenPoolApplet.start_active(view);method.assert_called_once()
+        for s in view.supervisors.values():s.start.assert_not_called()
+        view.own=None;view.active_role='user';applet.QwenPoolApplet.start_active(view);view.open_coordinated_caller.assert_called_once()
+        view.status_var.set.assert_called_with('Connect Tailscale and refresh first.')
+    def test_packaged_check_does_not_launch_ui(self):
+        import applet
+        from unittest.mock import patch
+        with patch.object(applet.tk,'Tk',side_effect=AssertionError('No GUI in check')):
+            self.assertEqual(applet.main(['--check']),0)
+
+    def test_legacy_stale_toggle_cannot_enable_reconnect_or_broad_access(self):
+        import applet
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        view=SimpleNamespace(auto_reconnect=Mock(),supervisors={'user':Mock(),'host':Mock(),'coordinator':Mock()},tray=Mock(),
+            allow_tailnet_var=Mock(),coord_directory=SimpleNamespace(allow_tailnet=True),_coord_action=Mock())
+        applet.QwenPoolApplet._toggle_auto_reconnect(view)
+        view.auto_reconnect.set.assert_called_once_with(False)
+        for s in view.supervisors.values():s.set_auto_reconnect.assert_called_once_with(False)
+        applet.QwenPoolApplet._toggle_coord_tailnet(view)
+        view.allow_tailnet_var.set.assert_called_once_with(False);self.assertFalse(view.coord_directory.allow_tailnet)
+
+    @unittest.skipUnless(__import__('os').environ.get('QWENPOOL_TEST_TK'),'Optional native hidden Tk widget fixture')
+    def test_native_hidden_first_run_role_panel(self):
+        import applet,tkinter as tk
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        root=tk.Tk();root.withdraw();view=None
+        try:
+            with patch.object(applet.QwenPoolApplet,'scan_peers'),patch.object(applet.QwenPoolApplet,'_tick'):
+                view=applet.QwenPoolApplet(root,enable_tray=False)
+                self.assertFalse(view.legacy_preview);self.assertFalse(view.auto_reconnect.get());self.assertFalse(view.allow_tailnet_var.get())
+                self.assertEqual(view.private_frame.winfo_manager(),'grid');self.assertEqual(view.user_frame.winfo_manager(),'')
+                self.assertEqual(view.primary_btn.cget('text'),'Open coordinated caller')
+                view.own={'id':'fixture','is_owner':True}
+                view.switch_role('host');self.assertEqual(view.primary_btn.cget('text'),'Open coordinated host')
+                self.assertEqual(view.private_managed.winfo_manager(),'pack');self.assertEqual(view.private_startup.winfo_manager(),'pack');self.assertEqual(view.host_frame.winfo_manager(),'')
+                view.switch_role('coordinator');self.assertEqual(view.primary_btn.cget('text'),'Open coordinated owner')
+                self.assertEqual(view.private_managed.winfo_manager(),'');self.assertEqual(view.private_startup.winfo_manager(),'');self.assertEqual(view.coord_frame.winfo_manager(),'')
+                self.assertFalse(any(s.is_running() for s in view.supervisors.values()))
+        finally:
+            root.update_idletasks();root.destroy();del view,root
+            import gc;gc.collect()
 
 
 if __name__ == '__main__':

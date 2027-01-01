@@ -27,6 +27,15 @@ def main(argv=None):
     if args[0]=="enroll":
         import enrollment
         return enrollment.main(args[1:])
+    if args[0]=="coordinated":
+        import coordinated_ui
+        return coordinated_ui.main(args[1:])
+    if args[0]=="managed-profile":
+        import managed_engine
+        return managed_engine.profile_main(args[1:])
+    if args[0]=="doctor":
+        import setup_doctor
+        return setup_doctor.main(args[1:])
     if args[0]=="--version":
         print("Qwen Pool "+pool.VERSION);return 0
     return pool.main(args)

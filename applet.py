@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""T3 Code-styled cross-platform QwenPool applet (Windows & Linux).
+"""QwenPool cross-platform private coordinated applet.
 
-- Three independent roles (Host, Caller, Coordinator) run simultaneously without
-  interrupting each other when switching tabs.
-- Caller requires NO coordinator: it discovers tailnet hosts directly, exposes
-  an OpenAI-compatible swarm proxy + unlimited API key generator + aggregate
-  analytics, and hides specific desktop identities.
-- Host works with one click (direct tailnet listener on TCP 18768, auto-approve
-  ON by default, optional model selector + live host analytics).
-- Coordinator is strictly for tailnet-owner administration.
+Normal startup opens the selected role view; no hosting, authorization or
+model load is implied. Developer legacy preview must be explicitly selected.
 """
 import argparse
+from pathlib import Path
 import json
 import multiprocessing
 import os
@@ -30,6 +25,10 @@ import caller_api
 import device_link
 import device_wire
 import direct_swarm
+import setup_doctor
+import direct_access
+import coordinated_ui
+import secrets
 import hub
 import hub_ui
 import identity
@@ -152,8 +151,9 @@ def _flat_btn(parent, text, command, *, primary=False, danger=False, font=None, 
 
 
 class QwenPoolApplet:
-    def __init__(self, win, initial_role='user', start_minimized=False, enable_tray=True):
+    def __init__(self, win, initial_role='user', start_minimized=False, enable_tray=True, legacy_preview=False):
         self.win = win
+        self.legacy_preview = legacy_preview is True
         self.ui_font, self.mono_font = _fonts()
         self.scale = max(1.0, win.winfo_fpixels('1i') / 96.0)
         win.title('QwenPool')
@@ -162,15 +162,19 @@ class QwenPoolApplet:
 
         # Active tab (switching NEVER stops other roles!)
         self.active_role = initial_role if initial_role in ('host', 'user', 'coordinator') else 'user'
-        self.auto_reconnect = tk.BooleanVar(value=True)
+        self.auto_reconnect = tk.BooleanVar(value=False)
         self.close_to_tray = tk.BooleanVar(value=True)
-        self.auto_approve_var = tk.BooleanVar(value=True)
+        self.auto_approve_var = tk.BooleanVar(value=False)
         self.auto_approve_event = threading.Event()
-        self.auto_approve_event.set()
         self.real_llama = tk.BooleanVar(value=False)
         self.selected_model_label = 'demo'
         self.selected_model_path = ''
-        self.allow_tailnet_var = tk.BooleanVar(value=True)
+        self.allow_tailnet_var = tk.BooleanVar(value=False)
+        self.setup_dialog = None
+        self.setup_run_id = 0
+        self.setup_shown = False
+        self.direct_local_ticket=secrets.token_hex(32)
+        self.coordinated_windows={}
 
         self.own = None
         self.peers = []
@@ -210,17 +214,17 @@ class QwenPoolApplet:
             'host': supervisor.SessionSupervisor(
                 self._run_host_session,
                 on_event=lambda k, d: self.events.put(('sup', ('host', k, d))),
-                auto_reconnect=True,
+                auto_reconnect=False,
             ),
             'user': supervisor.SessionSupervisor(
                 self._run_caller_session,
                 on_event=lambda k, d: self.events.put(('sup', ('user', k, d))),
-                auto_reconnect=True,
+                auto_reconnect=False,
             ),
             'coordinator': supervisor.SessionSupervisor(
                 self._run_coord_session,
                 on_event=lambda k, d: self.events.put(('sup', ('coordinator', k, d))),
-                auto_reconnect=True,
+                auto_reconnect=False,
             ),
         }
         self.last_tray_state = None
@@ -342,6 +346,13 @@ class QwenPoolApplet:
         self.ts_login_btn = _flat_btn(dev_card, 'Sign in to Tailscale', self.sign_in_tailscale,
                                       primary=True, font=(self.ui_font, 8, 'bold'), padx=8, pady=4)
 
+        _flat_btn(dev_card, 'Start here / setup help', self.open_setup,
+                  font=(self.ui_font, 8,'bold'), padx=8,pady=4).pack(fill='x',pady=(6,0))
+
+        if self.legacy_preview:
+            _flat_btn(dev_card, 'Developer: manage direct peers', self.open_direct_access,
+                      font=(self.ui_font, 8,'bold'), padx=8,pady=4).pack(fill='x',pady=(6,0))
+
         # Spacer
         tk.Frame(sidebar, bg=BG_SIDEBAR).pack(fill='both', expand=True)
 
@@ -351,9 +362,8 @@ class QwenPoolApplet:
         foot.pack(fill='x')
         tk.Label(foot, text='STABILITY', bg=BG_SIDEBAR, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 4))
-        ttk.Checkbutton(foot, text='Auto-reconnect on drop', variable=self.auto_reconnect,
-                        style='Sidebar.TCheckbutton',
-                        command=self._toggle_auto_reconnect).pack(anchor='w')
+        tk.Label(foot,text='Safe recovery: Managed host settings',bg=BG_SIDEBAR,fg=TEXT_MUTED,
+                 font=(self.ui_font,8),wraplength=180,justify='left').pack(anchor='w')
         if self.tray.available:
             ttk.Checkbutton(foot, text='Keep alive in tray on close', variable=self.close_to_tray,
                             style='Sidebar.TCheckbutton').pack(anchor='w', pady=(2, 0))
@@ -390,10 +400,10 @@ class QwenPoolApplet:
         self.primary_btn.pack(side='left', padx=(0, 6))
         self.restart_btn = _flat_btn(hdr_btns, 'Restart', self.restart_active,
                                      font=(self.ui_font, 9), padx=10, pady=6)
-        self.restart_btn.pack(side='left', padx=(0, 6))
+        if self.legacy_preview:self.restart_btn.pack(side='left', padx=(0, 6))
         self.stop_btn = _flat_btn(hdr_btns, 'Stop', self.stop_active,
                                   danger=True, font=(self.ui_font, 9, 'bold'), padx=10, pady=6)
-        self.stop_btn.pack(side='left', padx=(0, 6 if self.tray.available else 0))
+        if self.legacy_preview:self.stop_btn.pack(side='left', padx=(0, 6 if self.tray.available else 0))
         if self.tray.available:
             _flat_btn(hdr_btns, 'Tray', self.hide_to_tray,
                       font=(self.ui_font, 9), padx=10, pady=6).pack(side='left')
@@ -406,6 +416,16 @@ class QwenPoolApplet:
         self.user_frame = self._build_user_view(self.content)
         self.host_frame = self._build_host_view(self.content)
         self.coord_frame = self._build_coord_view(self.content)
+        self.private_frame=_card(self.content,pad=(18,16))
+        self.private_title=tk.Label(self.private_frame,text='',bg=BG_CARD,fg=TEXT,font=(self.ui_font,16,'bold'),anchor='w')
+        self.private_title.pack(anchor='w',pady=(0,10))
+        self.private_desc=tk.Label(self.private_frame,text='',bg=BG_CARD,fg=TEXT_MUTED,font=(self.ui_font,11),anchor='w',justify='left',wraplength=550)
+        self.private_desc.pack(anchor='w',fill='x',pady=(0,14))
+        self.private_primary=_flat_btn(self.private_frame,'Open role',self.start_active,primary=True,font=(self.ui_font,10,'bold'))
+        self.private_primary.pack(anchor='w',pady=5)
+        self.private_managed=_flat_btn(self.private_frame,'Managed host (on-demand)',self.open_managed_host,font=(self.ui_font,10,'bold'))
+        self.private_startup=_flat_btn(self.private_frame,'Start at login settings',self.open_startup_settings,font=(self.ui_font,9,'bold'))
+        tk.Label(self.private_frame,text='Private preview. Use the same verified build on each device. No public listener, automatic enrollment or direct fallback.',bg=BG_CARD,fg=TEXT_DIM,font=(self.ui_font,9),wraplength=550,justify='left').pack(anchor='w',pady=(20,4))
 
         status_bar = tk.Frame(main, bg=BG_SIDEBAR, padx=18, pady=6,
                               highlightbackground=BORDER, highlightthickness=1)
@@ -413,7 +433,7 @@ class QwenPoolApplet:
         self.status_var = tk.StringVar(value='Ready. Switching tabs never stops active roles.')
         tk.Label(status_bar, textvariable=self.status_var, bg=BG_SIDEBAR, fg=TEXT_MUTED,
                  font=(self.mono_font, 8), anchor='w').pack(side='left', fill='x', expand=True)
-        tk.Label(status_bar, text='TAILNET AUTO-ALLOW', bg=BG_INPUT, fg=GREEN,
+        tk.Label(status_bar, text='PRIVATE NETWORK · PREVIEW', bg=BG_INPUT, fg=TEXT_MUTED,
                  font=(self.mono_font, 7, 'bold'), padx=6, pady=2).pack(side='right')
 
     def _metric_card(self, parent, col, label, value):
@@ -487,10 +507,13 @@ class QwenPoolApplet:
         _flat_btn(prow, 'Refresh swarm', self.refresh_direct_swarm,
                   font=(self.ui_font, 8), padx=10, pady=3).pack(side='right')
 
+        _flat_btn(prow,'Coordinated caller',self.open_coordinated_caller,
+                  primary=True,font=(self.ui_font,8,'bold'),padx=9,pady=3).pack(side='right',padx=4)
+
         # API Key Generator card
         gcard = _card(frame, pad=(14, 12))
         gcard.grid(row=2, column=0, sticky='ew', pady=(0, 12))
-        tk.Label(gcard, text='GENERATE API KEY  (UNLIMITED FULL-SWARM ACCESS)', bg=BG_CARD, fg=TEXT_DIM,
+        tk.Label(gcard, text='LEGACY DIRECT PREVIEW KEYS (LOCAL SESSION)', bg=BG_CARD, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 8))
         grow = tk.Frame(gcard, bg=BG_CARD)
         grow.pack(fill='x')
@@ -562,6 +585,9 @@ class QwenPoolApplet:
         ttk.Checkbutton(opts, text='Auto-approve incoming prompts (zero clicks)',
                         variable=self.auto_approve_var, style='Dark.TCheckbutton',
                         command=self._toggle_auto_approve).pack(side='left')
+        _flat_btn(opts,'Coordinated host',self.open_coordinated_host,
+                  primary=True,font=(self.ui_font,8,'bold'),padx=8,pady=4).pack(side='right',padx=4)
+        _flat_btn(opts,'Managed host',self.open_managed_host,font=(self.ui_font,8,'bold'),padx=8,pady=4).pack(side='right',padx=4)
         _flat_btn(opts, 'Select models', self.open_model_selector,
                   font=(self.ui_font, 9, 'bold'), padx=12, pady=4).pack(side='right')
         ttk.Checkbutton(opts, text='Real llama.cpp', variable=self.real_llama,
@@ -607,9 +633,9 @@ class QwenPoolApplet:
 
         pol_card = _card(frame, bg=BG_CARD, pad=(12, 8))
         pol_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
-        ttk.Checkbutton(pol_card, text='Allow same-tailnet devices automatically (recommended)',
-                        variable=self.allow_tailnet_var, style='Dark.TCheckbutton',
-                        command=self._toggle_coord_tailnet).pack(side='left')
+        _flat_btn(pol_card,'Open coordinated owner',self.open_coordinated_owner,
+                  primary=True,font=(self.ui_font,8,'bold'),padx=8,pady=4).pack(side='right',padx=4)
+        tk.Label(pol_card,text='Explicit device-role approval required',bg=BG_CARD,fg=TEXT_MUTED,font=(self.ui_font,8)).pack(side='left')
         for rkey, rlabel in (('host', 'Host'), ('user', 'Caller')):
             ttk.Radiobutton(pol_card, text=rlabel, variable=self.coord_role_filter, value=rkey,
                             style='Dark.TRadiobutton', command=self._update_coord_buttons).pack(side='right', padx=(8, 0))
@@ -673,24 +699,37 @@ class QwenPoolApplet:
                 w.configure(bg=bg)
             t.configure(fg=fg)
             self.role_dots[key].configure(bg=bg)
-        for f in (self.user_frame, self.host_frame, self.coord_frame):
+        for f in (self.user_frame, self.host_frame, self.coord_frame,self.private_frame):
             f.grid_forget()
+        if not self.legacy_preview:
+            title,subtitle,detail,button={
+                'user':('Use a model','Private coordinated caller','Connect to your approved coordinator. Generate or paste a revocable API key, then copy the local endpoint into your coding app.','Open coordinated caller'),
+                'host':('Host a model','Private coordinated host','Start with the synthetic demo to verify your coordinator connection. For actual on-demand models, choose Managed host and a qualified model profile. Review each incoming request.','Open coordinated host'),
+                'coordinator':('Manage the swarm','Private coordinator owner','Verify and approve each device separately as Host or Caller. Manage key usage, expiry and revocation. No automatic tailnet access.','Open coordinated owner')
+            }[role]
+            self.hdr_title.configure(text=title);self.hdr_sub.configure(text=subtitle)
+            self.private_title.configure(text=title);self.private_desc.configure(text=detail)
+            self.primary_btn.configure(text=button);self.private_primary.configure(text=button)
+            self.private_managed.pack_forget();self.private_startup.pack_forget()
+            if role=='host':
+                self.private_managed.pack(anchor='w',pady=5);self.private_startup.pack(anchor='w',pady=5)
+            self.private_frame.grid(row=0,column=0,sticky='nsew');self._update_header_buttons();return
         if role == 'user':
             self.user_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Caller API')
-            self.hdr_sub.configure(text='API key generator, swarm proxy & analytics — no coordinator required')
+            self.hdr_sub.configure(text='Developer direct caller preview — not coordinator-accounted')
             self.primary_btn.configure(text='Start proxy')
         elif role == 'host':
             self.host_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Host Model')
-            self.hdr_sub.configure(text='One-click direct tailnet hosting — zero approvals required')
+            self.hdr_sub.configure(text='Developer direct-host preview — explicit peer approval required')
             self.primary_btn.configure(text='Start hosting')
         else:
             self.coord_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Coordinator (Admin)')
             is_owner = bool(self.own and self.own.get('is_owner') is True)
             self.hdr_sub.configure(
-                text='Tailnet owner administration panel (optional — API calls work directly without it)'
+                text='Developer legacy coordinator — explicit device approvals required'
                 if (not self.own or is_owner)
                 else 'Restricted: only the Tailscale network owner can run the Coordinator'
             )
@@ -704,6 +743,10 @@ class QwenPoolApplet:
         running = sup.is_running()
         is_owner = bool(self.own and self.own.get('is_owner') is True)
         can_start = bool(self.own) and not running and (role != 'coordinator' or is_owner)
+        if not self.legacy_preview:
+            can_start=can_start or self._coordinated_open(role)
+            self.private_primary.configure(state='normal' if can_start else 'disabled')
+            self.private_managed.configure(state='normal' if self.own else 'disabled')
         self.primary_btn.configure(state='normal' if can_start else 'disabled')
         self.restart_btn.configure(state='normal' if running else 'disabled')
         self.stop_btn.configure(state='normal' if running else 'disabled')
@@ -737,6 +780,127 @@ class QwenPoolApplet:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _coordinated_open(self,role):
+        window=self.coordinated_windows.get(role)
+        if window is not None:
+            try:return bool(window.winfo_exists())
+            except tk.TclError:return False
+        return False
+
+    def open_startup_settings(self):
+        import startup_ui
+        startup_ui.StartupPanel(tk.Toplevel(self.win))
+
+    def open_coordinated_caller(self):
+        if self._coordinated_open('user'):
+            self.coordinated_windows['user'].lift();return
+        if self.supervisors['user'].is_running():
+            self.status_var.set('Stop legacy Caller API before starting coordinated mode.')
+            return
+        self.coordinated_windows['user']=coordinated_ui.open_caller(self.win).win
+
+    def open_coordinated_host(self):
+        if self._coordinated_open('host'):
+            self.coordinated_windows['host'].lift();return
+        if self._coordinated_open('coordinator') or self.supervisors['host'].is_running():
+            self.status_var.set('Stop legacy hosting before starting coordinated mode.')
+            return
+        import devices_ui
+        dialog=tk.Toplevel(self.win)
+        self.coordinated_windows['host']=dialog
+        devices_ui.Devices(dialog,'host')
+
+    def open_managed_host(self):
+        if self._coordinated_open('host'):
+            self.coordinated_windows['host'].lift();return
+        if self._coordinated_open('coordinator') or self.supervisors['host'].is_running():
+            self.status_var.set('Stop legacy coordinator/hosting before managed hosting.');return
+        import managed_host_ui
+        dialog=tk.Toplevel(self.win)
+        self.coordinated_windows['host']=dialog
+        managed_host_ui.ManagedHost(dialog)
+
+    def open_coordinated_owner(self):
+        if self._coordinated_open('coordinator'):
+            self.coordinated_windows['coordinator'].lift();return
+        if self._coordinated_open('host') or self.supervisors['coordinator'].is_running() or self.supervisors['host'].is_running():
+            self.status_var.set('Stop legacy coordinator/host before starting coordinated mode.')
+            return
+        if not self.own or self.own.get('is_owner') is not True:
+            self.status_var.set('Only a verified tailnet owner can start the coordinated service.')
+            return
+        demo=messagebox.askyesnocancel('Coordinator setup','Start one local synthetic demo worker with manual review?\nYes: coordinator + demo, No: coordinator only.',parent=self.win)
+        if demo is not None:
+            keep=messagebox.askyesnocancel('Key retention','Keep authorized API keys until expiry or revocation through verified coordinator restarts?\nYes: opt into private durable key hashes and usage metadata. No: session-only keys. Previously retained keys are not erased by choosing No.',default='no',parent=self.win)
+            if keep is not None:self.coordinated_windows['coordinator']=coordinated_ui.open_owner(self.win,local_demo=demo,keep_keys=keep)
+
+    def open_direct_access(self):
+        if not self.own:
+            self.status_var.set('Connect Tailscale and refresh before approving exact peers.')
+            return
+        direct_access.open_dialog(self.win,self.own)
+
+    def open_setup(self):
+        """Role-aware, read-only wizard. Never starts services or grants access."""
+        if self.setup_dialog is not None and self.setup_dialog.winfo_exists():
+            self.setup_dialog.lift()
+            return
+        self.setup_shown = True
+        dialog = tk.Toplevel(self.win)
+        self.setup_dialog = dialog
+        dialog.title('QwenPool · Start here')
+        dialog.geometry('680x520')
+        dialog.minsize(460,320)
+        dialog.configure(bg=BG_APP)
+        role = tk.StringVar(value=self.active_role)
+        top=tk.Frame(dialog,bg=BG_APP,padx=12,pady=8)
+        top.pack(fill='x')
+        tk.Label(top,text='Choose your role:',bg=BG_APP,fg=TEXT,
+                 font=(self.ui_font,10,'bold')).pack(side='left')
+        self.setup_role_buttons=[]
+        for val,label in (('user','Use AI'),('host','Host AI'),('coordinator','Network owner')):
+            button=tk.Radiobutton(top,text=label,value=val,variable=role,bg=BG_APP,
+                           fg=TEXT,selectcolor=BG_CARD,activebackground=BG_CARD,
+                           command=lambda:refresh())
+            button.pack(side='left',padx=6)
+            self.setup_role_buttons.append(button)
+        report=ScrolledText(dialog,wrap='word',bg=BG_CARD,fg=TEXT,font=(self.ui_font,10),state='disabled')
+        report.pack(fill='both',expand=True,padx=12,pady=(0,10))
+        actions=tk.Frame(dialog,bg=BG_APP,padx=12,pady=8);actions.pack(fill='x')
+        def close():
+            self.setup_run_id += 1
+            self.setup_dialog = None
+            dialog.destroy()
+        def refresh():
+            self.setup_run_id += 1
+            run_id=self.setup_run_id
+            selected=role.get()
+            report.configure(state='normal')
+            report.delete('1.0','end')
+            report.insert('end','Checking local setup. Nothing will be changed.\n')
+            report.configure(state='disabled')
+            refresh_btn.configure(state='disabled')
+            for button in self.setup_role_buttons:button.configure(state='disabled')
+            def work():
+                try:
+                    checks=setup_doctor.inspect(selected)
+                    result=setup_doctor.render(selected,checks)
+                except Exception:
+                    result='Unable to verify setup. Close the wizard and retry from your normal account. No changes were made.'
+                self.events.put(('setup_report',(run_id,result)))
+            threading.Thread(target=work,daemon=True).start()
+        def proceed():
+            selected=role.get()
+            close()
+            self.switch_role(selected)
+        self.setup_report=report
+        refresh_btn=_flat_btn(actions,'Run checks again',refresh,font=(self.ui_font,9,'bold'))
+        self.setup_refresh_btn=refresh_btn
+        refresh_btn.pack(side='left')
+        _flat_btn(actions,'Open selected role',proceed,primary=True,font=(self.ui_font,9,'bold')).pack(side='right')
+        dialog.protocol('WM_DELETE_WINDOW',close)
+        refresh()
+
     def scan_peers(self):
         if self.scanning:
             return
@@ -764,6 +928,8 @@ class QwenPoolApplet:
             self._ts_next_poll = time.monotonic() + 5.0
             self.status_var.set('Sign in to Tailscale to authenticate automatically.')
             self._update_header_buttons()
+            if not self.setup_shown and not self.hidden:
+                self.open_setup()
             return
         self.ts_login_btn.pack_forget()
         self._ts_logging_in = False
@@ -771,26 +937,25 @@ class QwenPoolApplet:
         owner_tag = 'OWNER' if own.get('is_owner') is True else 'MEMBER'
         self.dev_name.configure(text=own['name'])
         self.dev_meta.configure(text=f"{own['ip']}  •  {owner_tag}")
-        binds = ['127.0.0.1']
-        if own.get('ip') and own['ip'] not in binds:
-            binds.append(own['ip'])
-        self.bind_combo.configure(values=binds)
+        # Legacy direct preview only uses a local harness bridge.
+        self.caller_proxy_bind.set('127.0.0.1')
+        self.bind_combo.configure(values=['127.0.0.1'])
         self._apply_role_view()
         self._update_header_buttons()
 
     # ---- Independent Session Runners ----
     def _run_caller_session(self, session_stop, mark_online):
-        def complete(model_id, messages):
+        def complete(model_id, messages, max_tokens=None):
             with self.caller_routes_lock:
                 target = self.caller_routes.get(model_id)
             if not target:
                 raise RuntimeError('Host offline.')
-            real_model, ip, port, _busy = target
-            return direct_swarm.complete_direct(self.own['ip'], ip, real_model, messages, session_stop, port=port)
+            real_model, ip, port, _busy, peer = target
+            return direct_swarm.complete_direct(self.own, peer, real_model, messages, session_stop, port=port, max_tokens=max_tokens, self_ticket=self.direct_local_ticket)
 
         port = int(self.caller_proxy_port.get().strip() or '18767')
-        bind = self.caller_proxy_bind.get().strip() or '127.0.0.1'
-        bridge = caller_api.Bridge({}, complete, session_stop, port=port, bind_host=bind)
+        bind = '127.0.0.1'
+        bridge = caller_api.Bridge({}, complete, session_stop, port=port, bind_host=bind, complete_with_limit=complete)
         bridge.start_proxy(bind_host=bind, port=port)
         self.bridge = bridge
         self.events.put(('caller_ready', bridge.url))
@@ -809,7 +974,7 @@ class QwenPoolApplet:
             own, peers = identity.snapshot()
         except Exception:
             return
-        found = direct_swarm.discover_direct(own, peers, include_self=True)
+        found = direct_swarm.discover_direct(own, peers, include_self=True,self_ticket=self.direct_local_ticket)
         with self.caller_routes_lock:
             self.caller_routes = found
             self.caller_host_count = len(found)
@@ -834,7 +999,7 @@ class QwenPoolApplet:
                 return
             def valid():
                 return not session_stop.is_set()
-            with direct_swarm.serve_direct_host(self.own, token, valid, session_stop) as (dport, model):
+            with direct_swarm.serve_direct_host(self.own, token, valid, session_stop,self_ticket=self.direct_local_ticket) as (dport, model):
                 mark_online()
                 self.events.put(('host_status', f'Serving {model} directly on {self.own["ip"]}:{dport} (no coordinator needed)'))
                 device_link.host_loop(worker, valid, lambda k, v: self.events.put(('host_' + k, v)),
@@ -842,7 +1007,7 @@ class QwenPoolApplet:
 
     def _run_coord_session(self, session_stop, mark_online):
         identity.require_owner(self.own)
-        self.coord_directory = hub_ui.Directory(allow_tailnet=self.allow_tailnet_var.get())
+        self.coord_directory = hub_ui.Directory(allow_tailnet=False)
         def authorize(ip, r):
             return self.coord_directory.authorize(ip, r) if not session_stop.is_set() else None
         def notify(msg):
@@ -858,6 +1023,13 @@ class QwenPoolApplet:
     # ---- Per-role actions (never stop sibling roles!) ----
     def start_active(self):
         role = self.active_role
+        if not self.legacy_preview:
+            if not self.own and not self._coordinated_open(role):
+                self.status_var.set('Connect Tailscale and refresh first.');return
+            return {'user':self.open_coordinated_caller,'host':self.open_coordinated_host,'coordinator':self.open_coordinated_owner}[role]()
+        if self._coordinated_open(role) or (role=='host' and self._coordinated_open('coordinator')):
+            self.status_var.set('Close the coordinated role window before starting legacy mode.')
+            return
         if not self.own:
             self.status_var.set('Sign in to Tailscale first.')
             return
@@ -898,6 +1070,7 @@ class QwenPoolApplet:
 
     # ---- Caller API Key Actions ----
     def generate_api_key(self):
+        if not self.legacy_preview:return self.open_coordinated_caller()
         if not self.bridge or self.bridge.closed:
             if not self.own:
                 messagebox.showwarning('Tailscale offline', 'Sign in to Tailscale first.', parent=self.win)
@@ -1039,9 +1212,9 @@ class QwenPoolApplet:
 
     # ---- Coordinator helpers ----
     def _toggle_coord_tailnet(self):
+        self.allow_tailnet_var.set(False)
         if self.coord_directory is not None:
-            self.coord_directory.allow_tailnet = self.allow_tailnet_var.get()
-            self._append_coord('Same-tailnet auto-allow: ' + ('ON' if self.coord_directory.allow_tailnet else 'OFF'))
+            self.coord_directory.allow_tailnet=False
             self._coord_action('Refresh')
 
     def _append_coord(self, msg):
@@ -1085,10 +1258,9 @@ class QwenPoolApplet:
 
     # ---- Stability & Tray ----
     def _toggle_auto_reconnect(self):
-        enabled = self.auto_reconnect.get()
-        for sup in self.supervisors.values():
-            sup.set_auto_reconnect(enabled)
-        self.tray.set_auto_reconnect(enabled)
+        self.auto_reconnect.set(False)
+        for sup in self.supervisors.values():sup.set_auto_reconnect(False)
+        self.tray.set_auto_reconnect(False)
 
     def hide_to_tray(self):
         if self.tray.available:
@@ -1109,6 +1281,10 @@ class QwenPoolApplet:
             self.quit_app()
 
     def quit_app(self):
+        if any(self._coordinated_open(role) for role in ('user','host','coordinator')):
+            self.status_var.set('Close coordinated role windows first for a clean shutdown.')
+            self.show_window()
+            return
         self.quitting = True
         for sup in self.supervisors.values():
             sup.stop(timeout=2.0)
@@ -1132,8 +1308,9 @@ class QwenPoolApplet:
             self.show_window()
             self.switch_role('user')
         elif action == 'toggle_auto':
-            self.auto_reconnect.set(not self.auto_reconnect.get())
             self._toggle_auto_reconnect()
+            self.show_window();self.switch_role('host')
+            self.status_var.set('Configure verified optional reconnect in Managed host.')
         elif action == 'quit':
             self.quit_app()
 
@@ -1157,6 +1334,15 @@ class QwenPoolApplet:
                     elif st == 'error' and detail:
                         self.status_var.set(f'{r.title()} error: {detail}')
                     self._update_header_buttons()
+            elif kind == 'setup_report':
+                run_id,result=data
+                if run_id == self.setup_run_id and self.setup_dialog is not None and self.setup_dialog.winfo_exists():
+                    self.setup_report.configure(state='normal')
+                    self.setup_report.delete('1.0','end')
+                    self.setup_report.insert('end',result)
+                    self.setup_report.configure(state='disabled')
+                    self.setup_refresh_btn.configure(state='normal')
+                    for button in self.setup_role_buttons:button.configure(state='normal')
             elif kind == 'ts_login_done':
                 ok, msg = data
                 self._ts_logging_in = False
@@ -1224,10 +1410,16 @@ class QwenPoolApplet:
         # Update sidebar badge + telemetry for active role
         active_snap = self.supervisors[self.active_role].snapshot()
         col = STATE_COLORS.get(active_snap['state'], TEXT_DIM)
-        self.brand_dot.configure(fg=col)
-        self.state_pill.configure(text=STATE_LABELS.get(active_snap['state'], 'IDLE'), fg=col)
-        self.uptime_lbl.configure(text=f"UP {supervisor.format_uptime(active_snap['uptime'])}")
-        self.retries_lbl.configure(text=f"RETRY {active_snap['reconnects']}")
+        if self.legacy_preview:
+            self.brand_dot.configure(fg=col)
+            self.state_pill.configure(text=STATE_LABELS.get(active_snap['state'], 'IDLE'), fg=col)
+            self.uptime_lbl.configure(text=f"UP {supervisor.format_uptime(active_snap['uptime'])}")
+            self.retries_lbl.configure(text=f"RETRY {active_snap['reconnects']}")
+        else:
+            count=sum(self._coordinated_open(role) for role in ('user','host','coordinator'))
+            self.brand_dot.configure(fg=AMBER if count else TEXT_DIM)
+            self.state_pill.configure(text='ROLE OPEN' if count else 'IDLE',fg=AMBER if count else TEXT_DIM)
+            self.uptime_lbl.configure(text=f'WINDOWS {count}');self.retries_lbl.configure(text='See role status')
 
         if self.coord_broker is not None:
             items = self.coord_broker.swarm_summary()
@@ -1245,10 +1437,13 @@ class QwenPoolApplet:
         # Tray status reflects combined online roles
         online_roles = [r for r, s in self.supervisors.items() if s.snapshot()['state'] == 'online']
         tray_state = 'online' if online_roles else active_snap['state']
-        tray_key = (tray_state, tuple(online_roles), host_count)
+        open_roles=tuple(r for r in ('user','host','coordinator') if self._coordinated_open(r)) if not self.legacy_preview else ()
+        if open_roles:tray_state='connecting'
+        tray_key = (tray_state, tuple(online_roles), host_count, open_roles)
         if tray_key != self.last_tray_state:
             self.last_tray_state = tray_key
             tip = f"QwenPool - Active: {', '.join(r.title() for r in online_roles)}" if online_roles else f"QwenPool - {tray_state.title()}"
+            if open_roles:tip='QwenPool - Role windows open (see status)'
             self.tray.set_state(tray_state, tip)
 
         if not self.quitting:
@@ -1261,15 +1456,23 @@ def main(argv=None):
     parser.add_argument('--role', choices=('host', 'user', 'coordinator'), default='user')
     parser.add_argument('--minimized', action='store_true')
     parser.add_argument('--no-tray', action='store_true')
+    parser.add_argument('--legacy-preview',action='store_true',help='Explicit developer-only legacy direct controls; no automatic access or reconnect')
     parser.add_argument('--check', action='store_true', help='Run headless smoke check and exit')
+    parser.add_argument('--doctor', action='store_true', help='Read-only setup diagnostics without GUI')
     args = parser.parse_args(argv)
+    if args.doctor:
+        return setup_doctor.main(['--role',args.role])
     if args.check:
-        import pilot
-        print('PASS  QwenPool Applet check OK (modules loaded)')
+        import pilot,managed_host_ui,private_browser,devices_ui,coordinated_ui,startup_registration,coordinated_chat,pilot_setup,hardware_catalog,startup_ui
+        assets=Path(__file__).resolve().parent
+        for name in ('admin.html','worker.html','caller.html','mobile_caller.html','mobile_caller.js','mobile_caller.css'):
+            item=assets/name
+            if not item.is_file() or not 0<item.stat().st_size<=1024*1024:raise SystemExit('Packaged web asset unavailable: '+name)
+        print('PASS  QwenPool Applet check OK (modules and web assets loaded)')
         return 0
     win = tk.Tk()
     QwenPoolApplet(win, initial_role=args.role, start_minimized=args.minimized,
-                   enable_tray=not args.no_tray)
+                   enable_tray=not args.no_tray,legacy_preview=args.legacy_preview)
     win.mainloop()
     return 0
 

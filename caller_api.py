@@ -90,7 +90,7 @@ def discover(own, peer, valid, stop):
 
 
 class Bridge:
-    def __init__(self, routes, complete, stop, port=18767, info=None, bind_host='127.0.0.1'):
+    def __init__(self, routes, complete, stop, port=18767, info=None, bind_host='127.0.0.1', *, complete_with_limit=None, complete_global=None):
         self.routes = dict(routes)
         self.info = {}
         for name in self.routes:
@@ -103,6 +103,8 @@ class Bridge:
             else:
                 self.info[name] = {'name': name.split('/')[0], 'busy': False}
         self.complete, self.stop = complete, stop
+        self.complete_with_limit = complete_with_limit
+        self.complete_global = complete_global
         self.bind_host = _valid_bind_host(bind_host)
         self.port = int(port)
         self.lock = threading.Lock()
@@ -126,6 +128,7 @@ class Bridge:
         if self.server is None:
             server = Server((self.bind_host, self.port), Handler)
             server.bridge = self
+            server.expected_host = f'{self.bind_host}:{server.server_port}'
             self.server = server
             self.url = f'http://{self.bind_host}:{server.server_port}/v1'
             threading.Thread(target=server.serve_forever, args=(.1,), daemon=True).start()
@@ -142,14 +145,21 @@ class Bridge:
                 raise RuntimeError('Session closed.')
             if self.server is not None and self.bind_host == new_bind and self.port == new_port:
                 return self.url
-            old_server, self.server = self.server, None
-            self.bind_host = new_bind
-            self.port = new_port
+            # Keep the verified old listener and its URL intact until the
+            # requested replacement binds and starts successfully. A bind
+            # failure must not orphan a still-serving listener.
+            old_server = self.server
+            old_bind, old_port, old_url = self.bind_host, self.port, self.url
+            self.server = None
+            self.bind_host, self.port = new_bind, new_port
             try:
                 self._start_locked()
             except Exception:
-                # Restore closed-state URL without losing keys
-                self.url = f'http://{self.bind_host}:{self.port}/v1'
+                failed_server = self.server
+                self.server = old_server
+                self.bind_host, self.port, self.url = old_bind, old_port, old_url
+                if failed_server is not None:
+                    failed_server.server_close()
                 raise
             url = self.url
         if old_server:
@@ -331,8 +341,11 @@ class Bridge:
         with self.lock:
             return model_id in self.routes or (model_id in _AUTO_ALIASES and bool(self.routes))
 
-    def complete_auto(self, messages, allowed=None):
-        """Route a swarm/auto request to the first idle allowed host in round-robin order."""
+    def complete_auto(self, messages, allowed=None, *, max_tokens=None):
+        """Use one central reservation when a qualified coordinator adapter is installed."""
+        if self.complete_global is not None and allowed is None:
+            # One RPC to the coordinator; no per-caller fallback.
+            return self.complete_global(messages,max_tokens)
         with self.lock:
             candidates = [n for n in self.routes if allowed is None or n in allowed]
             if not candidates:
@@ -342,7 +355,6 @@ class Bridge:
             self._rr += 1
             idle = [n for n in ordered if n not in self._busy]
             plan = idle + [n for n in ordered if n in self._busy]
-        last_exc = None
         for target in plan:
             with self.lock:
                 if target not in self.routes or target in self._busy:
@@ -351,15 +363,35 @@ class Bridge:
             try:
                 with self._metrics_lock:
                     self._active_hosts.add(target)
-                return target, self.complete(target, messages)
-            except Exception as exc:
-                last_exc = exc
+                # After entering the transport, an error is ambiguous: the
+                # host could already be generating. Never fan it out or
+                # silently repeat the task on another machine.
+                return target, self._complete_budget(target, messages, max_tokens)
             finally:
                 with self._metrics_lock:
                     self._active_hosts.discard(target)
                 with self.lock:
                     self._busy.discard(target)
-        raise last_exc or RuntimeError('All swarm hosts are busy or unavailable.')
+        raise RuntimeError('All swarm hosts are busy or unavailable.')
+
+    def _complete_budget(self, target, messages, max_tokens):
+        if max_tokens is None:
+            return self.complete(target, messages)
+        if self.complete_with_limit is None:
+            raise RuntimeError('This adapter cannot enforce explicit output limits.')
+        return self.complete_with_limit(target, messages, max_tokens)
+
+    def complete_selected(self, target, messages, *, max_tokens=None):
+        """Share a single admission reservation with automatic routing."""
+        with self.lock:
+            if target not in self.routes or target in self._busy:
+                raise RuntimeError('Host busy or unavailable.')
+            self._busy.add(target)
+        try:
+            return self._complete_budget(target, messages, max_tokens)
+        finally:
+            with self.lock:
+                self._busy.discard(target)
 
     def close(self):
         with self.lock:
@@ -374,6 +406,9 @@ class Bridge:
 
 class Server(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
+    # Match the bounded request admission cap so brief scheduler stalls
+    # do not shed valid concurrent connections at the default backlog of 5.
+    request_queue_size = 64
 
     def process_request(self, request, address):
         if not self.bridge.slots.acquire(False):
@@ -416,7 +451,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         bridge = self.server.bridge
         auth = self.headers.get('Authorization', '')
-        expected_host = f'{bridge.bind_host}:{self.server.server_port}'
+        expected_host = self.server.expected_host
         if (self.headers.get_all('Host') != [expected_host]
                 or 'Origin' in self.headers or 'Transfer-Encoding' in self.headers
                 or len(self.headers.get_all('Authorization', [])) != 1):
@@ -455,6 +490,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             model = data['model']
             rows = data['messages']
             stream = data.get('stream', False)
+            limit_values = [data[k] for k in ('max_tokens','max_completion_tokens') if k in data]
+            if (any(type(v) is not int or not 1 <= v <= 512 for v in limit_values)
+                    or len(set(limit_values)) > 1
+                    or (limit_values and bridge.complete_with_limit is None)):
+                raise ValueError()
+            max_tokens = limit_values[0] if limit_values else None
             resp_fmt = data.get('response_format')
             if resp_fmt is not None and (not isinstance(resp_fmt, dict) or resp_fmt.get('type', 'text') != 'text'):
                 raise ValueError()
@@ -494,9 +535,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         bridge._begin_call(None if is_auto else model)
         try:
             if is_auto:
-                served_model, answer = bridge.complete_auto(messages, allowed=allowed)
+                served_model, answer = bridge.complete_auto(messages, allowed=allowed, max_tokens=max_tokens)
             else:
-                answer = bridge.complete(model, messages)
+                answer = bridge.complete_selected(model, messages, max_tokens=max_tokens)
         except Exception:
             bridge._end_call(None if is_auto else model, time.monotonic() - started, error=True)
             return self.fail(503, 'Host busy, declined or offline. Refresh hosts in QwenPool.')

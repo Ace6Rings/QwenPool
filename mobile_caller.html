@@ -1,0 +1,13 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>QwenPool · Private caller</title><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script></head>
+<body><main><header><h1>QwenPool</h1><p>Private caller preview</p></header>
+<section><h2>Session key</h2><p>Only approved devices can connect. Use an authorized key or create your own. The host and coordinator can see your requests.</p>
+<label for="key">API key</label><input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste coordinator key">
+<label for="scope">New key scope</label><select id="scope"><option value="qwenpool/auto">Auto only</option><option value="all">Auto + named models</option><option value="qwenpool/local-model">Local generic model</option><option value="qwenpool/swift-iq3">Swift IQ3</option><option value="qwenpool/swift-iq4">Swift IQ4</option><option value="qwenpool/basalt-iq3">Basalt IQ3</option><option value="qwenpool/glimmer-1.5">Glimmer 1.5</option><option value="qwenpool/kicad-4b">KiCad 4B</option><option value="qwenpool/demo">Synthetic demo</option></select><div class="row"><button id="issue">Create key</button><button id="forget" class="secondary">Forget key</button></div>
+<p id="keyInfo" role="status"></p></section>
+<section><h2>Chat</h2><label for="model">Model</label><select id="model"><option value="qwenpool/auto">Auto · available worker</option></select><button id="models" class="secondary">Refresh models</button>
+<div id="conversation" aria-live="polite"></div><label for="prompt">Message</label><textarea id="prompt" autocomplete="off" rows="3" maxlength="1800" placeholder="Ask something…"></textarea>
+<div class="row"><button id="send">Send</button><button id="clear" class="secondary">New chat</button></div><p id="status" role="status">No model loaded in this browser.</p></section>
+<section><h2>Your issued keys</h2><button id="refresh" class="secondary">Refresh keys</button><div id="keys"></div></section>
+<footer>Preview only · no app-saved chat history or key storage · use only within the approved encrypted private network.</footer></main></body></html>

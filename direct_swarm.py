@@ -3,8 +3,8 @@
 """Direct tailnet peer-to-peer swarm transport — no coordinator required for API calls.
 
 Hosts listen directly on their Tailscale IPv4 address (TCP 18768) and verify
-every caller is live on the same tailnet (and not explicitly denied).
-Callers discover online hosts directly across the tailnet, including the local
+each remote caller is explicitly approved for this direct role and remains live.
+Callers discover only explicitly approved online direct hosts, including the local
 machine itself so a single PC can serve as Host + Caller + Coordinator at once.
 """
 import concurrent.futures
@@ -12,6 +12,8 @@ import contextlib
 import hashlib
 import ipaddress
 import socket
+import secrets
+import re
 import threading
 import time
 
@@ -22,30 +24,54 @@ import pool
 DIRECT_PORT = 18768
 
 
-def _allowed_peer(ip, own, store):
-    """True when ip is self or an online same-tailnet non-denied peer."""
-    if ip == own['ip']:
-        return True
-    if ipaddress.IPv4Address(ip) not in wire.TAIL:
-        return False
+def _binding(device):
+    fields = ('tail', 'id', 'user', 'ip')
+    if not isinstance(device, dict) or any(not isinstance(device.get(k), str) or not device[k] for k in fields):
+        return None
+    return tuple(device[k] for k in fields)
+
+
+def _peer_binding(ip, own, store, role='host'):
+    """Return the pinned live identity or None; even self must remain live."""
     try:
+        if ipaddress.IPv4Address(ip) not in wire.TAIL:
+            return None
         current, peers = identity.snapshot()
-        if current['tail'] != own['tail']:
-            return False
+        expected = _binding(own)
+        if expected is None or _binding(current) != expected:
+            return None
+        if ip == own['ip']:
+            return expected+('self',)
         for peer in peers:
             if peer['ip'] == ip and peer['tail'] == own['tail']:
-                return not store.denied(current, peer, 'host')
+                if role not in ('host','user'):
+                    return None
+                epoch=store.approval_epoch(current,peer,'direct-'+role)
+                binding=_binding(peer)
+                if binding is not None and isinstance(epoch,str) and len(epoch)==32:
+                    return binding+(epoch,)
+                return None
     except Exception:
-        return False
-    return False
+        pass
+    return None
+
+
+def _allowed_peer(ip, own, store):
+    return _peer_binding(ip, own, store) is not None
+
+
+def _valid_ticket(value):
+    return isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) is not None
 
 
 @contextlib.contextmanager
-def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
+def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT, self_ticket=None):
     """Serve direct tailnet chat/discovery requests on own['ip']:18768."""
     address = own['ip']
     if ipaddress.IPv4Address(address) not in wire.TAIL:
         raise RuntimeError('Direct host needs a Tailscale IPv4 address.')
+    if self_ticket is not None and not _valid_ticket(self_ticket):
+        raise ValueError('Invalid local app session ticket.')
     store = identity.Store()
     available = wire._local({'action': 'models'}, token).get('models', [])
     if len(available) != 1:
@@ -56,9 +82,20 @@ def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
     guard = threading.Lock()
 
     def handle(sock, ip):
-        if not valid() or not _allowed_peer(ip, own, store):
+        pin = _peer_binding(ip, own, store)
+        def authorized():
+            return not stop.is_set() and valid() and pin is not None and _peer_binding(ip, own, store) == pin
+        if pin is None or not valid() or stop.is_set():
             return
         req = wire._receive(sock, pool.MAX_REQUEST, 15, stop)
+        supplied=req.pop('local_ticket',None)
+        if ip==own['ip']:
+            if not _valid_ticket(self_ticket) or not _valid_ticket(supplied) or not secrets.compare_digest(self_ticket,supplied):
+                return
+        elif supplied is not None:
+            return
+        if not authorized():
+            return
         if req == {'action': 'models'}:
             wire._send(sock, {'models': [model], 'busy': busy.locked()}, 4096)
             return
@@ -69,10 +106,12 @@ def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
             wire._send(sock, {'error': 'Host busy.'}, 1024)
             return
         try:
+            if not authorized():
+                return
             result = wire._job(sock, req, token, stop)
         finally:
             busy.release()
-        if valid():
+        if authorized():
             wire._send(sock, result, pool.MAX_RESULT)
 
     def worker(client, ip):
@@ -122,56 +161,85 @@ def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
                 client.close()
 
 
-def _probe_host(own_ip, target, port, timeout=0.6):
+def _probe_host(own_ip, target, port, timeout=0.6, self_ticket=None):
     try:
         src = (own_ip, 0) if target['ip'] != own_ip else None
         kwargs = {'timeout': timeout}
         if src:
             kwargs['source_address'] = src
         with socket.create_connection((target['ip'], port), **kwargs) as sock:
-            wire._send(sock, {'action': 'models'}, 1024)
+            request={'action':'models'}
+            if target['ip']==own_ip:
+                if not _valid_ticket(self_ticket):return None
+                request['local_ticket']=self_ticket
+            wire._send(sock, request, 1024)
             resp = wire._receive(sock, 4096, 2.0)
         models = resp.get('models')
         if isinstance(models, list) and len(models) == 1 and models[0] in wire._MODELS:
             label = 'host-' + hashlib.sha256(target['id'].encode()).hexdigest()[:12]
             model_id = f"{label}/{models[0].split('/')[1]}"
-            return model_id, (models[0], target['ip'], port, bool(resp.get('busy')))
+            return model_id, (models[0], target['ip'], port, bool(resp.get('busy')), dict(target))
     except Exception:
         return None
     return None
 
 
-def discover_direct(own, peers, *, port=DIRECT_PORT, include_self=True, timeout=0.6):
+def discover_direct(own, peers, *, port=DIRECT_PORT, include_self=True, timeout=0.6, self_ticket=None):
     """Discover all reachable direct tailnet hosts without needing a coordinator."""
     targets = []
-    if include_self and own and own.get('ip'):
+    if include_self and own and own.get('ip') and _valid_ticket(self_ticket):
         targets.append(own)
     store = identity.Store()
     for p in peers:
-        if p.get('tail') == own.get('tail') and not store.denied(own, p, 'user'):
+        if p.get('tail') == own.get('tail') and store.approval_epoch(own,p,'direct-user'):
             targets.append(p)
     routes = {}
     if not targets:
         return routes
     workers = min(16, len(targets))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        for res in ex.map(lambda t: _probe_host(own['ip'], t, port, timeout=timeout), targets):
+        def probe(t):
+            pin=_peer_binding(t['ip'],own,store,'user')
+            if pin is None or pin[:4]!=_binding(t):
+                return None
+            result=_probe_host(own['ip'],t,port,timeout=timeout,self_ticket=self_ticket)
+            return result if _peer_binding(t['ip'],own,store,'user')==pin else None
+        for res in ex.map(probe, targets):
             if res:
                 model_id, meta = res
                 routes[model_id] = meta
     return routes
 
 
-def complete_direct(own_ip, target_ip, model, messages, stop, *, port=DIRECT_PORT):
-    """Send one chat completion directly to a tailnet host."""
+def complete_direct(own, target, model, messages, stop, *, port=DIRECT_PORT, max_tokens=None, self_ticket=None):
+    """Use a discovered, pinned peer rather than a stale bare IP address."""
+    expected = _binding(target)
+    if expected is None or _binding(own) is None:
+        raise RuntimeError('Missing verified device identity. Refresh hosts.')
+    own_ip, target_ip = own['ip'], target['ip']
+    store = identity.Store()
+    pin=_peer_binding(target_ip,own,store,'user')
+    def check():
+        if stop.is_set() or pin is None or pin[:4]!=expected or _peer_binding(target_ip, own, store, 'user') != pin:
+            raise RuntimeError('Host identity changed or access revoked. Refresh hosts.')
+    check()
     req = {'action': 'chat', 'model': model, 'messages': messages}
+    if max_tokens is not None:
+        req['max_tokens'] = max_tokens
+    if not wire._allowed(req):
+        raise RuntimeError('Invalid direct request.')
+    if target_ip==own_ip:
+        if not _valid_ticket(self_ticket):raise RuntimeError('Local app session ticket required.')
+        req['local_ticket']=self_ticket
     kwargs = {'timeout': 6}
     if target_ip != own_ip:
         kwargs['source_address'] = (own_ip, 0)
     try:
         with socket.create_connection((target_ip, port), **kwargs) as sock:
+            check()
             wire._send(sock, req, pool.MAX_REQUEST)
             resp = wire._receive(sock, pool.MAX_RESULT, 320, stop)
+        check()
     except (OSError, ValueError, RecursionError):
         raise RuntimeError('Host unreachable or busy.') from None
     if set(resp) != {'reply'} or not isinstance(resp['reply'], str):

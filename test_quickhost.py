@@ -49,7 +49,7 @@ class QuickHostTests(unittest.TestCase):
         self.assertFalse(worker.root.exists())
 
     def test_model_discovery(self):
-        with patch("builtins.input", side_effect=["", ""]), patch("sys.stdin.isatty", return_value=True), \
+        with patch("builtins.input", side_effect=["", "swift-iq3", ""]), patch("sys.stdin.isatty", return_value=True), \
              patch("getpass.getpass", return_value="test-key"), patch("http.client.HTTPConnection") as mock, \
              patch("pool.backend_idle") as idle:
             response = mock.return_value.getresponse.return_value.__enter__.return_value
@@ -57,5 +57,6 @@ class QuickHostTests(unittest.TestCase):
             response.read.return_value = b'{"data":[{"id":"test-model"}]}'
             settings = quickhost.dedicated_model()
             self.assertEqual(settings["model"], "test-model")
+            self.assertEqual(settings["alias"], "swift-iq3")
             self.assertEqual(settings["endpoint"], "http://127.0.0.1:8096/v1")
             idle.assert_called_once()

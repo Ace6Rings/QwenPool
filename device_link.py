@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
 """One active session, one pinned Tailscale peer, no stored bearer secrets."""
-import json
 import queue
 import threading
 import time
@@ -10,6 +9,7 @@ import device_wire
 import identity
 import pool
 import quickhost
+import host_review
 
 PORT = 18765
 FIELDS = ('tail', 'id', 'ip', 'user')
@@ -30,7 +30,7 @@ def pinned(role, own, peer, remembered, allow_tailnet=False):
     return remembered is True and store.trusted(own, peer, role)
 
 
-def host_loop(worker, valid, emit, stop, answers, auto_approve=None):
+def host_loop(worker, valid, emit, stop, answers, auto_approve=None, *, tagged_reviews=False):
     while not stop.wait(.2):
         pending = worker.state()['pending']
         if not pending:
@@ -49,23 +49,40 @@ def host_loop(worker, valid, emit, stop, answers, auto_approve=None):
                     raise
                 emit('status', 'Request expired or cancelled.')
             continue
-        emit('review', json.dumps(pending['request'], ensure_ascii=True, indent=2))
-        # A late approval must never apply to a different job.
-        while not stop.is_set():
+        text=host_review.worker_text(pending)
+        if text is None:
+            if not valid() or stop.is_set():return
             try:
-                answer = answers.get(timeout=.2)
-            except queue.Empty:
-                continue
-            if not valid() or stop.is_set():
-                return
-            try:
-                worker.approve(dict(id=job, allow=answer is True))
-                emit('status', 'Approved. Running locally.' if answer is True else 'Declined.')
+                worker.approve(dict(id=job,allow=False))
+                emit('status',host_review.REVIEW_REFUSED)
             except pool.PoolError as exc:
-                if exc.status != 409:
-                    raise
-                emit('status', 'Request expired or cancelled.')
-            break
+                if exc.status!=409:raise
+            continue
+        emit('review', (job,text) if tagged_reviews else text)
+        # In the coordinated owner path decisions and clear events are bound
+        # to this exact job, even when earlier review events arrive late.
+        try:
+            while not stop.is_set():
+                if tagged_reviews:
+                    current=worker.state()['pending']
+                    if not current or current['id']!=job:break
+                try:
+                    answer=answers.get(timeout=.2)
+                except queue.Empty:
+                    continue
+                if tagged_reviews:
+                    if type(answer) is not tuple or len(answer)!=2 or answer[0]!=job:continue
+                    answer=answer[1]
+                if not valid() or stop.is_set():return
+                try:
+                    worker.approve(dict(id=job,allow=answer is True))
+                    emit('status','Approved. Running locally.' if answer is True else 'Declined.')
+                except pool.PoolError as exc:
+                    if exc.status!=409:raise
+                    emit('status','Request expired or cancelled.')
+                break
+        finally:
+            if tagged_reviews:emit('review-clear',job)
 
 
 def caller_loop(own, peer, valid, emit, stop, answers):
@@ -75,15 +92,18 @@ def caller_loop(own, peer, valid, emit, stop, answers):
     histories = {n: [] for n in routes}
     busy_hosts = set()
 
-    def complete(name, messages):
+    def complete(name, messages, max_tokens=None):
         with state_lock:
             target = routes.get(name)
         if not target:
             raise RuntimeError('Host offline. Refresh hosts.')
         model, session = target
-        return device_wire.complete(own, peer, valid, model, messages, session, stop)
+        return device_wire.complete(own, peer, valid, model, messages, session, stop, max_tokens=max_tokens)
 
-    bridge = caller_api.Bridge(routes, complete, stop, info=info)
+    def complete_global(messages,max_tokens=None):
+        return device_wire.complete_auto(own,peer,valid,messages,stop,max_tokens=max_tokens)
+    bridge = caller_api.Bridge(routes, complete, stop, info=info, complete_with_limit=complete,
+                              complete_global=complete_global)
 
     def dispatch_one(name, prompt):
         if not isinstance(prompt, str) or not prompt.strip():
@@ -172,7 +192,7 @@ def caller_loop(own, peer, valid, emit, stop, answers):
         bridge.close()
 
 
-def start(role, own, peer, real, remembered, events, stop, answers, allow_tailnet=True, auto_approve=None):
+def start(role, own, peer, real, remembered, events, stop, answers, allow_tailnet=False, auto_approve=None):
     def emit(kind, text):
         events.put((kind, text))
 
@@ -205,7 +225,7 @@ def start(role, own, peer, real, remembered, events, stop, answers, allow_tailne
                 if port != PORT or not valid():
                     return
                 with device_wire.connect_host(own, peer, token, valid, stop,
-                                              lambda msg: emit('error', msg)) as model:
+                                              lambda msg: emit('error', msg),release_mode=getattr(worker,'release_mode',None)) as model:
                     threading.Thread(target=supervise, daemon=True).start()
                     mode_note = 'Auto-approving incoming prompts.' if (auto_approve and auto_approve.is_set()) else 'Reviewing incoming prompts manually.'
                     emit('status', f'Hosting {model} on {peer["name"]}. {mode_note}')

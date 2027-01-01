@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
 # QwenPool Coordinator | Windows preview
 
+> Using the current applet preview? Begin with [the self-service setup guide](QUICKSTART-PREVIEW.md) and its read-only diagnostics. The older pilot instructions below describe a different entry point.
+
 Use the same Coordinator build on three separate trusted Windows PCs. Extract the outer ZIP on each PC. Leave the inner ZIP intact. The launchers check Python 3.10+ with Tk and Tailscale. The older Devices release cannot join this build. Previous direct pair approvals are ignored.
 
 ## First connection

@@ -46,21 +46,34 @@ def dedicated_model():
     pilot.require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict),
                   "Use a dedicated server advertising exactly one model.")
     model = pool.require_text(rows[0].get("id"), "model ID", 256)
-    print("Found", ascii(model), "as qwenpool/local-model")
+    print("Found exact backend model ID",ascii(model))
+    import device_wire
+    choices=[x.removeprefix('qwenpool/') for x in device_wire._REAL_MODELS]
+    print("Choose an owner-confirmed alias (not a benchmark or model fingerprint):",", ".join(choices))
+    alias=input("Model alias [local-model]: ").strip() or "local-model"
+    pilot.require(alias in choices,"Choose a supported exact model alias.")
     context = int(input("Usable context tokens per slot [4096]: ").strip() or "4096")
-    settings = dict(endpoint=endpoint, model=model, local_api_key=key, alias="local-model",
+    settings = dict(endpoint=endpoint, model=model, local_api_key=key, alias=alias,
                     context=context, max_tokens=512, max_seconds=180, efforts=[])
     pool.backend_idle("llama-slots", settings, time.monotonic() + 4)
     return settings
 
 
 @contextlib.contextmanager
-def start_host(real=False, shared=False, *, ui_consent=False):
+def start_host(real=False, shared=False, *, ui_consent=False,local_settings=None):
     with contextlib.ExitStack() as stack:
         if real:
             root = pool.default_state("worker").parent.parent / "QwenPoolQuick"
-            settings = dedicated_model()
+            if local_settings is None:
+                settings=dedicated_model()
+            else:
+                if ui_consent is not True or not isinstance(local_settings,dict):
+                    raise RuntimeError('Explicit owner consent required for a managed engine.')
+                settings=dict(local_settings)
+                pool.backend_idle('llama-slots',settings,time.monotonic()+4)
+
         else:
+            if local_settings is not None:raise RuntimeError('Managed settings require a real dedicated engine.')
             temporary = stack.enter_context(tempfile.TemporaryDirectory(
                 prefix="qwenpool-", dir=pilot.BASE.parent if os.name == "nt" else None))
             root = Path(temporary) / "private"

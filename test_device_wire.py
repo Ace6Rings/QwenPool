@@ -43,6 +43,21 @@ def reply_to(sock, expected, response):
 
 
 class WireTests(unittest.TestCase):
+    def test_receipt_preserves_real_finish_reason_and_refuses_surprise_tools(self):
+        request=dict(CHAT,receipt=True,max_tokens=9)
+        def response(finish,**message):
+            return 200,pool.as_json({'choices':[{'message':dict(content='partial',**message),'finish_reason':finish}],
+                                     'usage':{'prompt_tokens':3,'completion_tokens':9}})
+        with patch('pilot.call',return_value=response('length')):
+            receipt=wire._local(request,TOKEN,release_mode='synthetic')
+        self.assertTrue(wire._valid_receipt(receipt,'synthetic',9))
+        self.assertEqual(receipt['finish_reason'],'length')
+        with patch('pilot.call',return_value=response('tool_calls',tool_calls=[{'id':'call_fixture'}])):
+            self.assertEqual(wire._local(request,TOKEN,release_mode='synthetic'),{'error':wire._FAILED})
+        with patch('pilot.call',return_value=response('stop',tool_calls=[{'id':'call_fixture'}])):
+            self.assertEqual(wire._local(request,TOKEN,release_mode='synthetic'),{'error':wire._FAILED})
+        self.assertFalse(wire._valid_receipt(dict(receipt,finish_reason='tool_calls'),'synthetic',9))
+
     def test_require_private_overlay(self):
         for a, b in [(HOST, USER), ({'ip':'0.0.0.0'}, USER), ({'ip':'100.67.1.3'}, {'ip':'100.67.1.3'})]:
             with self.assertRaises(RuntimeError), wire.connect_host(a, b, TOKEN, yes, threading.Event(), print):

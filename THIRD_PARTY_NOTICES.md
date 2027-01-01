@@ -12,3 +12,6 @@ Native releases are built on the target OS with CPython 3.11 or 3.12 and the off
 - Native Python extensions may rely on OS shared libraries. For Debian-package-owned files selected in a Linux build, corresponding installed distribution notices are copied where available. The native archive includes the exact source tree and build recipe; system libraries retain their own licenses. Inspect the generated library notices and bundle contents before distributing on another OS.
 
 The application's original code is AGPL-3.0-only. Third-party code retains its respective licenses. Nothing in this document grants rights over models, data, credentials, logs, or separately installed tools.
+
+
+Linux AppImage tooling: the official pinned AppImage type-2 runtime retains its MIT license and the original upstream publisher key; both are included verbatim under runtime-notices. The build verifies the runtime asset digest and detached publisher signature. Appimagetool is a build-only official checksum-pinned artifact; the resulting QwenPool AppImage is unsigned. The license and verified original publisher key are deliberately not relabeled as QwenPool AGPL code.

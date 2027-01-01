@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import re
+import secrets
 from pathlib import Path
 
 import pool
@@ -12,7 +13,7 @@ import quicknet
 
 
 def _role(role):
-    if role not in ('host', 'user', 'hub-host', 'hub-user'):
+    if role not in ('host', 'user', 'hub-host', 'hub-user', 'direct-host', 'direct-user'):
         raise ValueError('Choose host or user.')
     return role
 
@@ -30,8 +31,10 @@ def _device(d):
     return {k: d[k] for k in ('id', 'tail', 'ip', 'user', 'name')}
 
 
-def _online(node, tail):
-    if node.get('Online') is not True or node.get('Expired') or node.get('InNetworkMap') is False:
+def _online(node, tail, *, allow_offline=False):
+    if (node.get('Expired') or node.get('InNetworkMap') is False
+            or (node.get('Online') is not True and not
+                (allow_offline and node.get('Online') is False and node.get('InNetworkMap') is True))):
         return None
     expiry = node.get('KeyExpiry')
     if expiry and datetime.fromisoformat(expiry.replace('Z', '+00:00')) <= datetime.now(timezone.utc):
@@ -60,8 +63,11 @@ def require_owner(own):
         raise RuntimeError('Only the owner of this Tailscale network can run the Coordinator.')
 
 
-def snapshot():
-    state = quicknet._status()
+def snapshot(*,include_offline=False):
+    return snapshot_from_state(quicknet._status(),include_offline=include_offline)
+
+def snapshot_from_state(state,*,include_offline=False):
+    """Parse a locally verified daemon status object without a second CLI lookup."""
     try:
         net = state['CurrentTailnet']
         tail = net.get('StableID') or net['MagicDNSSuffix']
@@ -80,13 +86,14 @@ def snapshot():
             own['login'] = owner_login
         peers, ids, ips = [], {own['id']}, {own['ip']}
         for node in (state.get('Peer') or {}).values():
-            peer = _online(node, tail)
+            peer = _online(node, tail,allow_offline=include_offline)
             if not peer:
                 continue
             if peer['id'] in ids or peer['ip'] in ips:
                 raise RuntimeError('Ambiguous Tailscale device identity. Refresh and try again.')
             ids.add(peer['id'])
             ips.add(peer['ip'])
+            if include_offline:peer['online']=node.get('Online') is True
             peers.append(peer)
         return own, sorted(peers, key=lambda d: (d['name'].lower(), d['ip']))
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -124,7 +131,7 @@ class Store:
         path = self._file(own, peer, role)
         if own['tail'] != peer['tail'] or own['ip'] == peer['ip'] or own['id'] == peer['id']:
             raise ValueError('Choose another device on this tailnet.')
-        pool.atomic_json(path, dict(own=_device(own), peer=_device(peer), role=role, decision=decision))
+        pool.atomic_json(path, dict(own=_device(own), peer=_device(peer), role=role, decision=decision, epoch=secrets.token_hex(16)))
 
     def _read(self, path, own, role):
         try:
@@ -137,7 +144,10 @@ class Store:
                     and _binding(_device(saved['own'])) == _binding(own)
                     and self._file(own, peer, role) == path and peer['tail'] == own['tail']
                     and own['id'] != peer['id'] and own['ip'] != peer['ip']):
-                return peer, saved['decision']
+                epoch=saved.get('epoch')
+                if epoch is not None and (not isinstance(epoch,str) or not re.fullmatch(r'[0-9a-f]{32}',epoch)):
+                    raise ValueError('Invalid grant epoch')
+                return peer, saved['decision'], epoch
         except (TypeError, ValueError, KeyError):
             pass
         raise RuntimeError('Saved pairing is invalid. Remove it before reconnecting.')
@@ -148,6 +158,16 @@ class Store:
             return saved is not None and saved[1] == 'approved' and _binding(saved[0]) == _binding(peer)
         except (ValueError, RuntimeError, pool.PoolError, OSError):
             return False
+
+    def approval_epoch(self,own,peer,role):
+        """A fresh nonce per approval. Legacy decisions cannot issue new grants."""
+        try:
+            saved=self._read(self._file(own,peer,role),own,role)
+            if saved is not None and saved[1]=='approved' and _binding(saved[0])==_binding(peer):
+                return saved[2]
+        except (ValueError,RuntimeError,pool.PoolError,OSError):
+            pass
+        return None
 
     def denied(self, own, peer, role):
         # Keep blocking the same device ID even if it changes address.
@@ -164,7 +184,7 @@ class Store:
         pool.private_dir(self.root, create=False)
         files = self.root.glob(self._prefix(own, role) + '*.json')
         peers = (self._read(path, own, role) for path in files)
-        return sorted((p for p in peers if p), key=lambda p: (p[0]['name'].lower(), p[0]['ip']))
+        return sorted(((p[0],p[1]) for p in peers if p), key=lambda p: (p[0]['name'].lower(), p[0]['ip']))
 
     def forget(self, own, peer, role):
         path = self._file(own, peer, role)
