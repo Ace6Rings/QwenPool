@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
 """Measure synthetic fleet scheduling only, with disposable loopback gateway state.
 
 No model inference, real workers, remote peers, credentials, or accelerator work.
