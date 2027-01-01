@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Author/Maintainer: Ace6Rings (AI-assisted development)
-"""Session-scoped, caller-side OpenAI chat bridge. No credential travels to a peer."""
+"""Session-scoped, caller-side OpenAI chat bridge & optional swarm proxy. No credential travels to a peer."""
 import hashlib
 import http.server
+import ipaddress
 import json
 import re
 import secrets
@@ -11,6 +12,9 @@ import time
 import urllib.parse
 
 import device_wire as wire
+
+AUTO_MODEL = 'qwenpool/auto'
+_AUTO_ALIASES = frozenset((AUTO_MODEL, 'auto', 'swarm'))
 
 
 def _clean_label(value, fallback='', limit=40):
@@ -37,10 +41,19 @@ def _extract_text(content):
     raise ValueError()
 
 
+def _valid_bind_host(host):
+    if host in ('127.0.0.1', ''):
+        return '127.0.0.1'
+    addr = ipaddress.IPv4Address(host)
+    if addr.is_loopback or addr in wire.TAIL:
+        return str(addr)
+    raise ValueError('Proxy bind address must be 127.0.0.1 or a Tailscale IPv4 address.')
+
+
 def discover_catalog(own, peer, valid, stop):
     reply = wire._request(own, peer, valid, {'action': 'catalog'}, stop)
     rows = reply.get('hosts')
-    if not isinstance(rows, list) or len(rows) > 9:
+    if not isinstance(rows, list) or len(rows) > 65:
         raise RuntimeError('Update the coordinator and reconnect.')
     raw_info = reply.get('info')
     if raw_info is not None and not isinstance(raw_info, dict):
@@ -67,7 +80,7 @@ def discover_catalog(own, peer, valid, stop):
             busy = False
         info[name] = {'name': friendly, 'busy': busy}
     if not routes:
-        raise RuntimeError('No host online. Ask a host to register, then reconnect.')
+        raise RuntimeError('No host online. Click Start hosting on a host, then refresh.')
     return routes, info
 
 
@@ -77,7 +90,7 @@ def discover(own, peer, valid, stop):
 
 
 class Bridge:
-    def __init__(self, routes, complete, stop, port=18767, info=None):
+    def __init__(self, routes, complete, stop, port=18767, info=None, bind_host='127.0.0.1'):
         self.routes = dict(routes)
         self.info = {}
         for name in self.routes:
@@ -90,22 +103,60 @@ class Bridge:
             else:
                 self.info[name] = {'name': name.split('/')[0], 'busy': False}
         self.complete, self.stop = complete, stop
-        self.port = port
+        self.bind_host = _valid_bind_host(bind_host)
+        self.port = int(port)
         self.lock = threading.Lock()
         self.keys = {}
         self.key_meta = {}
         self.server = None
-        self.url = f'http://127.0.0.1:{self.port}/v1'
+        self.url = f'http://{self.bind_host}:{self.port}/v1'
         self.closed = False
-        self.slots = threading.BoundedSemaphore(16)
+        self.slots = threading.BoundedSemaphore(64)
+        self._rr = 0
+        self._busy = set()
 
     def _start_locked(self):
         if self.server is None:
-            server = Server(('127.0.0.1', self.port), Handler)
+            server = Server((self.bind_host, self.port), Handler)
             server.bridge = self
             self.server = server
-            self.url = 'http://127.0.0.1:%s/v1' % server.server_port
+            self.url = f'http://{self.bind_host}:{server.server_port}/v1'
             threading.Thread(target=server.serve_forever, args=(.1,), daemon=True).start()
+
+    def start_proxy(self, bind_host=None, port=None):
+        """Start or reconfigure the local/tailnet OpenAI-compatible swarm proxy without dropping active keys."""
+        new_bind = _valid_bind_host(self.bind_host if bind_host is None else bind_host)
+        new_port = self.port if port is None else int(port)
+        if not (0 <= new_port <= 65535):
+            raise ValueError('Port must be between 0 and 65535.')
+        old_server = None
+        with self.lock:
+            if self.closed or self.stop.is_set():
+                raise RuntimeError('Session closed.')
+            if self.server is not None and self.bind_host == new_bind and self.port == new_port:
+                return self.url
+            old_server, self.server = self.server, None
+            self.bind_host = new_bind
+            self.port = new_port
+            try:
+                self._start_locked()
+            except Exception:
+                # Restore closed-state URL without losing keys
+                self.url = f'http://{self.bind_host}:{self.port}/v1'
+                raise
+            url = self.url
+        if old_server:
+            old_server.shutdown()
+            old_server.server_close()
+        return url
+
+    def stop_proxy(self):
+        """Stop the HTTP proxy listener while keeping session keys ready to restart."""
+        with self.lock:
+            server, self.server = self.server, None
+        if server:
+            server.shutdown()
+            server.server_close()
 
     def ensure_started(self):
         with self.lock:
@@ -154,10 +205,11 @@ class Bridge:
             return sorted(new_keys - old_keys), sorted(old_keys - new_keys)
 
     def issue(self, name='', allowed_models=None):
+        """Issue a new API key. Default (allowed_models=None) grants unlimited full-swarm access."""
         clean_name = _clean_label(name, '', limit=40)
         with self.lock:
-            if self.closed or self.stop.is_set() or len(self.keys) >= 16:
-                raise RuntimeError('Session closed or 16-key limit reached.')
+            if self.closed or self.stop.is_set():
+                raise RuntimeError('Session closed.')
             allowed = None
             if allowed_models is not None:
                 selected = frozenset(allowed_models)
@@ -233,11 +285,40 @@ class Bridge:
 
     def model_list(self, allowed):
         with self.lock:
-            return [n for n in self.routes if allowed is None or n in allowed]
+            hosts = [n for n in self.routes if allowed is None or n in allowed]
+            if allowed is None and hosts:
+                return [AUTO_MODEL] + hosts
+            return hosts
 
     def has_model(self, model_id):
         with self.lock:
-            return model_id in self.routes
+            return model_id in self.routes or (model_id in _AUTO_ALIASES and bool(self.routes))
+
+    def complete_auto(self, messages, allowed=None):
+        """Route a swarm/auto request to the first idle allowed host in round-robin order."""
+        with self.lock:
+            candidates = [n for n in self.routes if allowed is None or n in allowed]
+            if not candidates:
+                raise RuntimeError('No host available in swarm.')
+            start = self._rr % len(candidates)
+            ordered = candidates[start:] + candidates[:start]
+            self._rr += 1
+            idle = [n for n in ordered if n not in self._busy]
+            plan = idle + [n for n in ordered if n in self._busy]
+        last_exc = None
+        for target in plan:
+            with self.lock:
+                if target not in self.routes or target in self._busy:
+                    continue
+                self._busy.add(target)
+            try:
+                return target, self.complete(target, messages)
+            except Exception as exc:
+                last_exc = exc
+            finally:
+                with self.lock:
+                    self._busy.discard(target)
+        raise last_exc or RuntimeError('All swarm hosts are busy or unavailable.')
 
     def close(self):
         with self.lock:
@@ -294,13 +375,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         bridge = self.server.bridge
         auth = self.headers.get('Authorization', '')
-        if (self.headers.get_all('Host') != ['127.0.0.1:%d' % self.server.server_port]
+        expected_host = f'{bridge.bind_host}:{self.server.server_port}'
+        if (self.headers.get_all('Host') != [expected_host]
                 or 'Origin' in self.headers or 'Transfer-Encoding' in self.headers
                 or len(self.headers.get_all('Authorization', [])) != 1):
-            return self.fail(401, 'Use an active QwenPool key and the displayed loopback URL.')
+            return self.fail(401, 'Use an active QwenPool key and the displayed proxy URL.')
         session = bridge._authenticate(auth)
         if session is None:
-            return self.fail(401, 'Use an active QwenPool key and the displayed loopback URL.')
+            return self.fail(401, 'Use an active QwenPool key and the displayed proxy URL.')
         label, allowed = session
         path = urllib.parse.urlsplit(self.path).path
         if self.command == 'GET' and path == '/v1/models':
@@ -311,9 +393,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = urllib.parse.unquote(path[len('/v1/models/'):])
             if not bridge.has_model(target):
                 return self.fail(404, 'Model not found. Refresh hosts in QwenPool.')
-            if allowed is not None and target not in allowed:
+            if target in _AUTO_ALIASES and allowed is not None:
+                return self.fail(403, 'Scoped keys must select an allowed host ID.')
+            if target not in _AUTO_ALIASES and allowed is not None and target not in allowed:
                 return self.fail(403, 'This API key is not allowed to call that host.')
-            return self.send(200, dict(id=target, object='model', created=0, owned_by='qwenpool'))
+            return self.send(200, dict(id=AUTO_MODEL if target in _AUTO_ALIASES else target,
+                                       object='model', created=0, owned_by='qwenpool'))
         if self.command != 'POST' or path != '/v1/chat/completions':
             return self.fail(404, 'Use /v1/models or /v1/chat/completions.')
         try:
@@ -355,13 +440,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.fail(400, 'Select a listed model and use text messages without tools.')
         if not bridge.has_model(model):
             return self.fail(400, 'Unknown model ID. Check GET /v1/models or refresh hosts in QwenPool.')
-        if allowed is not None and model not in allowed:
+        is_auto = model in _AUTO_ALIASES
+        if is_auto and allowed is not None:
+            return self.fail(403, 'Scoped keys must call one of their allowed host IDs.')
+        if not is_auto and allowed is not None and model not in allowed:
             return self.fail(403, 'This API key is not allowed to call the selected host.')
         if not bridge.accepts(auth):
             return self.fail(401, 'Key revoked.')
         bridge._record_use(label)
+        served_model = model
         try:
-            answer = bridge.complete(model, messages)
+            if is_auto:
+                served_model, answer = bridge.complete_auto(messages, allowed=allowed)
+            else:
+                answer = bridge.complete(model, messages)
         except Exception:
             return self.fail(503, 'Host busy, declined or offline. Refresh hosts in QwenPool.')
         if not bridge.accepts(auth):
@@ -370,7 +462,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         completion_tokens = _estimate_tokens(answer)
         usage = dict(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                      total_tokens=prompt_tokens + completion_tokens)
-        meta = dict(id='chatcmpl-' + secrets.token_hex(12), created=int(time.time()), model=model)
+        meta = dict(id='chatcmpl-' + secrets.token_hex(12), created=int(time.time()), model=served_model)
         message = dict(role='assistant', content=answer)
         if stream:
             def chunk(delta, reason, extra=None):

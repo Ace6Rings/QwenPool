@@ -82,7 +82,7 @@ class _Coordinator:
             return
         host = _Host(sock, ip, node, request['model'])
         with self.lock:
-            if node in self.hosts or len(self.hosts)>=8 or self.stop.is_set():
+            if node in self.hosts or len(self.hosts) >= 64 or self.stop.is_set():
                 busy = True
             else:
                 busy = False
@@ -157,6 +157,19 @@ class _Coordinator:
             host.pending_caller = None
             host.io.release()
 
+    def swarm_summary(self):
+        with self.lock:
+            hosts = list(self.hosts.values())
+            local = bool(self.local_session)
+            local_busy = bool(self.local_busy is not None and self.local_busy.locked())
+        items = []
+        if local:
+            items.append((self._clean_name(self.local_name, 'Coordinator'), 'local-model', local_busy))
+        for h in hosts:
+            if not h.closed.is_set():
+                items.append((self.peer_name(h.ip, 'host', h.ip), h.model.split('/')[-1], h.io.locked()))
+        return items
+
     def handle(self, sock, ip, local_handler=None):
         request = wire._receive(sock, pool.MAX_REQUEST, 15, self.stop)
         if request.get('action') == 'register':
@@ -182,9 +195,9 @@ class _Coordinator:
                     info[label] = {'name': self.peer_name(h.ip, 'host', label), 'busy': h.io.locked()}
             if self.identity(ip,'user') == node:
                 payload = {'hosts': rows, 'info': info}
-                if len(pool.as_json(payload)) > 8192:
+                if len(pool.as_json(payload)) > 65536:
                     payload = {'hosts': rows}
-                wire._send(sock, payload, 8192)
+                wire._send(sock, payload, 65536)
             return
         target = next((h for h in hosts if h.session == request.get('session')), None)
         if target:
@@ -247,7 +260,7 @@ def serve(own, authorize, notify, *, local_handler=None, on_start=None, describe
                 return
             with guard:
                 if (hub.stop.is_set() or ip == address or ipaddress.IPv4Address(ip) not in wire.TAIL
-                        or len(clients) >= 40 or sum(addr == ip for addr, _ in clients.values()) >= 14):
+                        or len(clients) >= 128 or sum(addr == ip for addr, _ in clients.values()) >= 32):
                     client.close()
                     continue
                 thread = threading.Thread(target=worker, args=(client, ip), daemon=True)

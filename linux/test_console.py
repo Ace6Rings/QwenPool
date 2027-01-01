@@ -48,7 +48,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_tailnet_auto_connect(self):
         with patch('console.identity.Store') as db, patch('console.identity.snapshot', return_value=(OWN, [PEER])), \
-             patch('builtins.input', side_effect=['1', 'y']), patch('console.session', return_value=0) as session:
+             patch('builtins.input', side_effect=['1']), patch('console.session', return_value=0) as session:
             db.return_value.decisions.return_value = []
             db.return_value.denied.return_value = False
             db.return_value.trusted.return_value = False
@@ -58,7 +58,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_host_and_caller(self):
         received = []
-        def start(role, own, peer, real, trusted, events, stop, answers, allow_tailnet=True):
+        def start(role, own, peer, real, trusted, events, stop, answers, allow_tailnet=True, auto_approve=None):
             if role == 'host':
                 events.put(('review','prompt'))
                 received.append(answers.get(timeout=2))

@@ -81,19 +81,26 @@ class HarnessTest(unittest.TestCase):
         _, scoped_key = self.bridge.issue(name='AlphaOnly', allowed_models=['host-a/demo'])
         _, all_key = self.bridge.issue(name='AllHosts')
 
-        # Scoped key only sees Alpha in /v1/models and gets 403 for Beta.
+        # Scoped key only sees Alpha in /v1/models and gets 403 for Beta and qwenpool/auto.
         code, raw = self.request(scoped_key)
         self.assertEqual(code, 200)
         self.assertEqual([m['id'] for m in json.loads(raw)['data']], ['host-a/demo'])
         self.assertEqual(self.request(scoped_key, path='/v1/models/' + urllib.parse.quote('host-a/demo', safe=''))[0], 200)
         self.assertEqual(self.request(scoped_key, path='/v1/models/' + urllib.parse.quote('host-b/demo', safe=''))[0], 403)
+        self.assertEqual(self.request(scoped_key, {'model': 'qwenpool/auto', 'messages': [{'role': 'user', 'content': 'hi'}]})[0], 403)
         self.assertEqual(self.request(scoped_key, {'model': 'host-b/demo', 'messages': [{'role': 'user', 'content': 'hi'}]})[0], 403)
         code, raw = self.request(scoped_key, {'model': 'host-a/demo', 'messages': [{'role': 'user', 'content': 'hi'}]})
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)['choices'][0]['message']['content'], 'from-host-a/demo')
 
-        # Query strings on /v1/models still work.
-        self.assertEqual(self.request(all_key, path='/v1/models?limit=10')[0], 200)
+        # Full-swarm key sees qwenpool/auto first and round-robins across hosts.
+        code, raw = self.request(all_key, path='/v1/models?limit=10')
+        self.assertEqual(code, 200)
+        self.assertEqual([m['id'] for m in json.loads(raw)['data']], ['qwenpool/auto', 'host-a/demo', 'host-b/demo'])
+        r1 = json.loads(self.request(all_key, {'model': 'qwenpool/auto', 'messages': [{'role': 'user', 'content': '1'}]})[1])
+        r2 = json.loads(self.request(all_key, {'model': 'auto', 'messages': [{'role': 'user', 'content': '2'}]})[1])
+        self.assertEqual({r1['choices'][0]['message']['content'], r2['choices'][0]['message']['content']},
+                         {'from-host-a/demo', 'from-host-b/demo'})
 
         # Live refresh adds host-c WITHOUT invalidating active keys.
         added, removed = self.bridge.update_catalog(
@@ -102,13 +109,30 @@ class HarnessTest(unittest.TestCase):
         )
         self.assertEqual(added, ['host-c/demo'])
         self.assertEqual(removed, ['host-b/demo'])
-        # All-hosts key sees Alpha & Gamma.
+        # All-hosts key sees qwenpool/auto + Alpha & Gamma.
         code, raw = self.request(all_key)
-        self.assertEqual([m['id'] for m in json.loads(raw)['data']], ['host-a/demo', 'host-c/demo'])
+        self.assertEqual([m['id'] for m in json.loads(raw)['data']], ['qwenpool/auto', 'host-a/demo', 'host-c/demo'])
         # Scoped key does NOT silently gain access to newly added Gamma.
         code, raw = self.request(scoped_key)
         self.assertEqual([m['id'] for m in json.loads(raw)['data']], ['host-a/demo'])
         self.assertEqual(self.request(scoped_key, {'model': 'host-c/demo', 'messages': [{'role': 'user', 'content': 'hi'}]})[0], 403)
+
+    def test_unlimited_keys_and_proxy_restart(self):
+        stop = threading.Event()
+        self.bridge = caller_api.Bridge({'one': ('qwenpool/demo', '0' * 32)}, lambda *_: 'ok', stop, 0)
+        self.addCleanup(self.bridge.close)
+        # Reject public bind address
+        with self.assertRaises(ValueError):
+            self.bridge.start_proxy(bind_host='0.0.0.0', port=0)
+        # Issue >16 keys (no artificial cap)
+        keys = [self.bridge.issue(name=f'App-{i}') for i in range(20)]
+        self.assertEqual(self.bridge.key_count(), 20)
+        self.bridge.stop_proxy()
+        self.assertFalse(self.bridge.is_running())
+        self.bridge.start_proxy(bind_host='127.0.0.1', port=0)
+        self.assertTrue(self.bridge.is_running())
+        # Keys remain valid after proxy restart
+        self.assertEqual(self.request(keys[-1][1])[0], 200)
 
     @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
     @patch.object(wire, 'WIRE', 0)

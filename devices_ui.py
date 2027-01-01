@@ -69,6 +69,9 @@ class Devices:
         win.rowconfigure(2, weight=1)
         self.role = tk.StringVar(value=role)
         self.real = tk.BooleanVar()
+        self.auto_approve_var = tk.BooleanVar(value=True)
+        self.auto_approve_event = threading.Event()
+        self.auto_approve_event.set()
         self.all_hosts = tk.BooleanVar(value=False)
         self.own = self.store = self.stop = self.thread = None
         self.devices, self.active = {}, None
@@ -184,6 +187,10 @@ class Devices:
         self.end = self.button(actions, 'Stop', self.disconnect, PALE, ALERT)
         self.end.pack(side='right')
         self.model = ttk.Checkbutton(actions, text='Real llama.cpp', variable=self.real)
+        self.auto_approve_chk = ttk.Checkbutton(
+            actions, text='Auto-approve prompts', variable=self.auto_approve_var,
+            command=self.toggle_auto_approve,
+        )
 
         # Always-structured Host & API toolbar (shown in User mode)
         self.tools = tk.Frame(right, bg=PALE, padx=8, pady=6)
@@ -201,7 +208,7 @@ class Devices:
         self.host_summary = tk.Label(btn_row, text='Connect to load hosts and generate API keys',
                                      bg=PALE, fg=MUTED, font=('Segoe UI', 9), anchor='w')
         self.host_summary.pack(side='left', fill='x', expand=True)
-        self.api_btn = self.button(btn_row, 'API keys', self.api_keys, BORDER, INK)
+        self.api_btn = self.button(btn_row, 'API keys & Proxy', self.api_keys, BORDER, INK)
         self.api_btn.configure(font=('Segoe UI', 9, 'bold'), padx=9, pady=3)
         self.api_btn.pack(side='right')
         self.new_chat_btn = self.button(btn_row, 'New chat', self.clear_chat, WHITE, INK)
@@ -267,11 +274,21 @@ class Devices:
             else:
                 lbl.configure(text=title, fg=MUTED, font=('Segoe UI', 9))
 
+    def toggle_auto_approve(self):
+        if self.auto_approve_var.get():
+            self.auto_approve_event.set()
+            self.status.set('Host auto-approve ON (no manual prompt approval).')
+        else:
+            self.auto_approve_event.clear()
+            self.status.set('Host auto-approve OFF (manual review enabled).')
+
     def update_api_button(self):
         active = bool(self.connected and self.bridge and not self.bridge.closed)
         count = self.bridge.key_count() if active else 0
+        proxy = ' • Proxy ON' if (active and self.bridge.is_running()) else ''
+        label = f'API keys ({count}){proxy}' if count else f'API keys & Proxy{proxy}'
         self.api_btn.configure(
-            text=f'API keys ({count})' if count else 'API keys',
+            text=label,
             bg=ACCENT if active else BORDER,
             fg=WHITE if active else MUTED,
         )
@@ -409,15 +426,16 @@ class Devices:
         for child in self.controls.winfo_children():
             child.pack_forget()
         self.model.pack_forget()
+        self.auto_approve_chk.pack_forget()
         self.steps_bar.pack_forget()
         self.tools.pack_forget()
         self.real.set(False)
         if role == 'host':
-            self.model.pack(side='left', padx=10)
+            self.model.pack(side='left', padx=(10, 4))
+            self.auto_approve_chk.pack(side='left', padx=(6, 0))
             self.allow.pack(side='left')
             self.deny.pack(side='right')
-            self.display('Register with the coordinator', 'Approve the coordinator, then register your model. The default model '
-                         'returns a simulated reply. You review every request here.', True)
+            self.display('One-click hosting', 'Select a coordinator on the left and click Start hosting.\nNo approvals required inside your tailnet. Incoming prompts are auto-approved by default (untick Auto-approve prompts for manual review).', True)
         else:
             self.steps_bar.pack(before=self.actions, fill='x', pady=(0, 8))
             self.tools.pack(before=self.log, fill='x', pady=(0, 8))
@@ -494,7 +512,7 @@ class Devices:
         item = next(iter(self.tree.selection()), None)
         peer, online, saved, denied = self.devices.get(item, (None, False, False, False))
         self.selection.set(f"{peer['ip']}   /   {peer['id']}" if peer else 'No device selected')
-        self.launch.configure(text='Register model' if self.role.get() == 'host' else 'Connect')
+        self.launch.configure(text='Start hosting' if self.role.get() == 'host' else 'Connect')
         self.enabled(self.approve, online and not saved and not running)
         self.enabled(self.block, online and not denied and not running)
         self.enabled(self.end, running and not self.stop.is_set())
@@ -502,6 +520,7 @@ class Devices:
         self.enabled(self.launch, online and not denied and not running and not self.scanning)
         for control in [self.refresh, self.model, *self.roles]:
             self.enabled(control, not running and not self.scanning)
+        self.enabled(self.auto_approve_chk, True)
         self.update_steps()
         if self.role.get() == 'user' and not running and not self.scanning and peer:
             guidance = (peer['id'], online, saved, denied)
@@ -555,23 +574,21 @@ class Devices:
             return
         role = self.role.get()
         real = role == 'host' and self.real.get()
-        detail = f"{peer['name']}   •   {peer['ip']}\nDevice ID   {peer['id']}\n\n"
-        detail += ('Register with this coordinator? It can send approved callers’ requests for your review.' if role == 'host'
-                   else 'Connect to this coordinator? Both coordinator and model host can read your prompts.')
-        if real:
-            detail += '\n\nComplete model setup in the terminal. Enter the server key there only.'
-        if not messagebox.askokcancel('Start session', detail):
-            return
         self.active = key
         self.transcripts.clear()
         self.all_transcript.clear()
         self.host_busy.clear()
         self.connected = False
         self.events, self.stop, self.answers = queue.Queue(), threading.Event(), queue.Queue()
-        self.display(peer['name'], 'Complete setup in the terminal.' if real else 'Connecting and loading available hosts...', True)
+        if self.auto_approve_var.get():
+            self.auto_approve_event.set()
+        else:
+            self.auto_approve_event.clear()
+        self.display(peer['name'], 'Complete setup in the terminal.' if real else ('Starting hosting...' if role == 'host' else 'Connecting and loading swarm hosts...'), True)
         self.status.set('Starting session...')
         self.thread = threading.Thread(target=device_link.start, daemon=True,
-            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers, True))
+            args=(role, self.own, peer, real, saved, self.events, self.stop, self.answers, True,
+                  self.auto_approve_event if role == 'host' else None))
         self.selected()
         self.thread.start()
 
@@ -602,10 +619,10 @@ class Devices:
             self.key_window.lift()
             return
         win = self.key_window = tk.Toplevel(self.win)
-        win.title('QwenPool   /   API keys for 3rd-party apps')
+        win.title('QwenPool   /   API keys & Swarm Proxy')
         win.configure(bg=PALE)
-        win.geometry(f'{int(660 * self.scale)}x{int(640 * self.scale)}')
-        win.minsize(int(560 * self.scale), int(520 * self.scale))
+        win.geometry(f'{int(690 * self.scale)}x{int(690 * self.scale)}')
+        win.minsize(int(580 * self.scale), int(560 * self.scale))
 
         def flash(btn, text, orig):
             btn.configure(text=text)
@@ -621,14 +638,14 @@ class Devices:
         frame.pack(fill='both', expand=True)
 
         # Header + live server status
-        tk.Label(frame, text='Connect a 3rd-party OpenAI-compatible app', bg=PALE, fg=NAVY,
+        tk.Label(frame, text='API keys & Swarm Proxy (unlimited swarm access)', bg=PALE, fg=NAVY,
                  font=('Segoe UI', 13, 'bold')).pack(anchor='w')
         status_var = tk.StringVar()
         status_lbl = tk.Label(frame, textvariable=status_var, bg=PALE, fg=ACCENT,
                               font=('Segoe UI', 9, 'bold'))
         status_lbl.pack(anchor='w', pady=(2, 8))
 
-        # Connection details card
+        # Connection details & Swarm Proxy card
         conn_card = tk.Frame(frame, bg=WHITE, padx=12, pady=10)
         conn_card.pack(fill='x', pady=(0, 8))
         url_row = tk.Frame(conn_card, bg=WHITE)
@@ -641,9 +658,27 @@ class Devices:
                               command=lambda: copy(url_box.get(), url_copy, 'Copy'))
         url_copy.pack(side='right')
 
+        proxy_row = tk.Frame(conn_card, bg=WHITE)
+        proxy_row.pack(fill='x', pady=(6, 2))
+        tk.Label(proxy_row, text='Proxy bind', width=10, anchor='w', bg=WHITE, fg=MUTED,
+                 font=('Segoe UI', 9)).pack(side='left')
+        bind_options = ['127.0.0.1']
+        if self.own and self.own.get('ip') and self.own['ip'] not in bind_options:
+            bind_options.append(self.own['ip'])
+        bind_var = tk.StringVar(value=bridge.bind_host if bridge.bind_host in bind_options else '127.0.0.1')
+        bind_combo = ttk.Combobox(proxy_row, textvariable=bind_var, values=bind_options, state='readonly', width=16)
+        bind_combo.pack(side='left', padx=(6, 8))
+        tk.Label(proxy_row, text='Port', bg=WHITE, fg=MUTED, font=('Segoe UI', 9)).pack(side='left')
+        port_var = tk.StringVar(value=str(bridge.port))
+        port_entry = ttk.Entry(proxy_row, textvariable=port_var, width=8)
+        port_entry.pack(side='left', padx=(4, 8))
+        proxy_btn = self.button(proxy_row, 'Start proxy', None, ACCENT, WHITE)
+        proxy_btn.configure(font=('Segoe UI', 9, 'bold'), padx=9, pady=3)
+        proxy_btn.pack(side='right')
+
         hosts_header = tk.Frame(conn_card, bg=WHITE)
         hosts_header.pack(fill='x', pady=(8, 2))
-        tk.Label(hosts_header, text='Connected hosts / Model IDs', bg=WHITE, fg=INK,
+        tk.Label(hosts_header, text='Swarm Model IDs (use qwenpool/auto for automatic load-balancing)', bg=WHITE, fg=INK,
                  font=('Segoe UI', 9, 'bold')).pack(side='left')
         ttk.Button(hosts_header, text='Refresh hosts', command=self.refresh_hosts).pack(side='right')
         hosts_box = tk.Frame(conn_card, bg=WHITE)
@@ -652,7 +687,7 @@ class Devices:
         # Generate key card
         gen_card = tk.Frame(frame, bg=WHITE, padx=12, pady=10)
         gen_card.pack(fill='x', pady=(0, 8))
-        tk.Label(gen_card, text='Generate a new API key', bg=WHITE, fg=INK,
+        tk.Label(gen_card, text='Generate API key (unlimited keys)', bg=WHITE, fg=INK,
                  font=('Segoe UI', 10, 'bold')).pack(anchor='w')
         name_row = tk.Frame(gen_card, bg=WHITE)
         name_row.pack(fill='x', pady=(6, 4))
@@ -666,10 +701,10 @@ class Devices:
         scope_vars = {}
         scope_frame = tk.Frame(gen_card, bg=WHITE)
         scope_frame.pack(fill='x', pady=(2, 6))
-        ttk.Radiobutton(scope_frame, text='All session hosts (includes future refreshes)',
+        ttk.Radiobutton(scope_frame, text='Full swarm access (all hosts + qwenpool/auto, includes newly joined)',
                         variable=scope_mode, value='all',
                         command=lambda: render_host_checks()).pack(anchor='w')
-        ttk.Radiobutton(scope_frame, text='Only selected hosts:',
+        ttk.Radiobutton(scope_frame, text='Optional: restrict to selected hosts:',
                         variable=scope_mode, value='selected',
                         command=lambda: render_host_checks()).pack(anchor='w')
         checks_box = tk.Frame(scope_frame, bg=WHITE, padx=18)
@@ -710,7 +745,7 @@ class Devices:
             sel = keys_tree.selection()
             keys_tree.delete(*keys_tree.get_children())
             for item in bridge.list_keys():
-                access = 'All session hosts' if item['allowed'] is None else f"{len(item['allowed'])} selected"
+                access = 'Full swarm' if item['allowed'] is None else f"{len(item['allowed'])} selected"
                 keys_tree.insert('', 'end', iid=item['id'], text=item['name'],
                                  values=(item['id'], access, item['requests'], item['last_used'] or item['created']))
             if sel and keys_tree.exists(sel[0]):
@@ -723,14 +758,28 @@ class Devices:
             url_box.insert(0, bridge.url)
             url_box.configure(state='readonly')
             if bridge.is_running():
-                status_var.set(f'● Local API running on {bridge.url}')
+                status_var.set(f'● Swarm proxy running on {bridge.url}')
                 status_lbl.configure(fg=ACCENT)
+                proxy_btn.configure(text='Stop proxy', bg=PALE, fg=ALERT)
             else:
-                status_var.set('○ Starts automatically when you generate your first API key')
+                status_var.set('○ Proxy stopped — click Start proxy or generate an API key')
                 status_lbl.configure(fg=MUTED)
+                proxy_btn.configure(text='Start proxy', bg=ACCENT, fg=WHITE)
             for child in hosts_box.winfo_children():
                 child.destroy()
             routes, info = bridge.routes_snapshot()
+            # Show qwenpool/auto first
+            auto_row = tk.Frame(hosts_box, bg=WHITE)
+            auto_row.pack(fill='x', pady=2)
+            tk.Label(auto_row, text=f"Swarm auto  [{len(routes)} online]", width=22,
+                     anchor='w', bg=WHITE, fg=NAVY, font=('Segoe UI', 9, 'bold')).pack(side='left')
+            abox = ttk.Entry(auto_row)
+            abox.insert(0, 'qwenpool/auto')
+            abox.configure(state='readonly')
+            abox.pack(side='left', fill='x', expand=True, padx=4)
+            abtn = ttk.Button(auto_row, text='Copy ID')
+            abtn.configure(command=lambda b=abtn: copy('qwenpool/auto', b, 'Copy ID'))
+            abtn.pack(side='right')
             for mid in routes:
                 friendly = info.get(mid, {}).get('name', mid)
                 busy = self.host_busy.get(mid, info.get(mid, {}).get('busy', False))
@@ -748,6 +797,23 @@ class Devices:
                 btn.pack(side='right')
             render_host_checks()
 
+        def toggle_proxy():
+            if bridge.is_running():
+                bridge.stop_proxy()
+                refresh_hosts_panel()
+                self.update_api_button()
+                return
+            try:
+                p = int(port_var.get().strip())
+                bridge.start_proxy(bind_host=bind_var.get().strip(), port=p)
+            except (OSError, RuntimeError, ValueError) as exc:
+                messagebox.showerror('Cannot start proxy', str(exc), parent=win)
+                return
+            refresh_hosts_panel()
+            self.update_api_button()
+
+        proxy_btn.configure(command=toggle_proxy)
+
         def create():
             allowed = None
             if scope_mode.get() == 'selected':
@@ -757,16 +823,17 @@ class Devices:
                     messagebox.showwarning('No host selected', 'Check at least one host for this API key.', parent=win)
                     return
             try:
+                if not bridge.is_running():
+                    bridge.start_proxy(bind_host=bind_var.get().strip(), port=int(port_var.get().strip()))
                 label, key = bridge.issue(name=name_entry.get().strip(), allowed_models=allowed)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 messagebox.showerror('Cannot start API', str(exc), parent=win)
                 return
             name_entry.delete(0, 'end')
             refresh_hosts_panel()
             refresh_keys_table()
-            routes, _ = bridge.routes_snapshot()
-            sample_model = (allowed or list(routes))[0] if (allowed or routes) else 'coordinator/local-model'
-            access_desc = 'All session hosts' if allowed is None else ', '.join(allowed)
+            sample_model = 'qwenpool/auto' if allowed is None else allowed[0]
+            access_desc = 'Full swarm (all hosts + qwenpool/auto)' if allowed is None else ', '.join(allowed)
 
             popup = tk.Toplevel(win)
             popup.title('Save your API key now')
@@ -775,7 +842,7 @@ class Devices:
             pad.pack(fill='both', expand=True)
             tk.Label(pad, text='API key created — shown once', bg=WHITE, fg=NAVY,
                      font=('Segoe UI', 12, 'bold')).pack(anchor='w')
-            tk.Label(pad, text=f'Key ID: {label}   •   Access: {access_desc}\nPaste this key into your trusted local app. Keep QwenPool connected.',
+            tk.Label(pad, text=f'Key ID: {label}   •   Access: {access_desc}\nProxy: {bridge.url}  •  Keep QwenPool connected.',
                      bg=WHITE, fg=MUTED, justify='left', font=('Segoe UI', 9)).pack(anchor='w', pady=(4, 8))
             box = ttk.Entry(pad, width=68)
             box.insert(0, key)
@@ -819,7 +886,7 @@ class Devices:
 
         def sample_models():
             routes, _ = bridge.routes_snapshot()
-            return list(routes) or ['coordinator/local-model']
+            return ['qwenpool/auto'] + list(routes) if routes else ['qwenpool/auto']
 
         b_curl = ttk.Button(snip_row, text='Copy cURL',
                             command=lambda: copy(_curl_snippet(bridge.url, sample_models()[0]), b_curl, 'Copy cURL'))
@@ -845,8 +912,13 @@ class Devices:
                 return
             refresh_keys_table()
             if bridge.is_running():
-                status_var.set(f'● Local API running on {bridge.url}')
+                status_var.set(f'● Swarm proxy running on {bridge.url}')
                 status_lbl.configure(fg=ACCENT)
+                proxy_btn.configure(text='Stop proxy', bg=PALE, fg=ALERT)
+            else:
+                status_var.set('○ Proxy stopped — click Start proxy or generate an API key')
+                status_lbl.configure(fg=MUTED)
+                proxy_btn.configure(text='Start proxy', bg=ACCENT, fg=WHITE)
             self.key_refresh_job = win.after(1000, poll)
 
         poll()
@@ -951,6 +1023,9 @@ class Devices:
                     if self.all_hosts.get():
                         self.append_entry(None, label, reply, to_all=True)
                     self.status.set(f'{friendly} replied ({elapsed:.1f}s)')
+            elif kind == 'auto_approved':
+                self.display('Auto-approved request', 'Running locally on this host.')
+                self.status.set('Hosting — auto-approved incoming request')
             elif kind == 'review':
                 self.display('Review before approving', text, True)
                 self.input_access(review=True)

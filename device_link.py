@@ -30,12 +30,23 @@ def pinned(role, own, peer, remembered, allow_tailnet=False):
     return remembered is True and store.trusted(own, peer, role)
 
 
-def host_loop(worker, valid, emit, stop, answers):
+def host_loop(worker, valid, emit, stop, answers, auto_approve=None):
     while not stop.wait(.2):
         pending = worker.state()['pending']
         if not pending:
             continue
         job = pending['id']
+        if auto_approve is not None and auto_approve.is_set():
+            if not valid() or stop.is_set():
+                return
+            try:
+                worker.approve(dict(id=job, allow=True))
+                emit('auto_approved', job)
+            except pool.PoolError as exc:
+                if exc.status != 409:
+                    raise
+                emit('status', 'Request expired or cancelled.')
+            continue
         emit('review', json.dumps(pending['request'], ensure_ascii=True, indent=2))
         # A late approval must never apply to a different job.
         while not stop.is_set():
@@ -159,7 +170,7 @@ def caller_loop(own, peer, valid, emit, stop, answers):
         bridge.close()
 
 
-def start(role, own, peer, real, remembered, events, stop, answers, allow_tailnet=True):
+def start(role, own, peer, real, remembered, events, stop, answers, allow_tailnet=True, auto_approve=None):
     def emit(kind, text):
         events.put((kind, text))
 
@@ -194,8 +205,9 @@ def start(role, own, peer, real, remembered, events, stop, answers, allow_tailne
                 with device_wire.connect_host(own, peer, token, valid, stop,
                                               lambda msg: emit('error', msg)) as model:
                     threading.Thread(target=supervise, daemon=True).start()
-                    emit('status', 'Registered ' + model + ' with ' + peer['name'] + '. Waiting for a request.')
-                    host_loop(worker, valid, emit, stop, answers)
+                    mode_note = 'Auto-approving incoming prompts.' if (auto_approve and auto_approve.is_set()) else 'Reviewing incoming prompts manually.'
+                    emit('status', f'Hosting {model} on {peer["name"]}. {mode_note}')
+                    host_loop(worker, valid, emit, stop, answers, auto_approve=auto_approve)
         else:
             threading.Thread(target=supervise, daemon=True).start()
             caller_loop(own, peer, valid, emit, stop, answers)

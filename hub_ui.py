@@ -128,7 +128,10 @@ class Dashboard:
                 if not self.busy:
                     self.action('Refresh')
         ttk.Checkbutton(panel, text='Allow same-tailnet devices without approval (block with Deny/Revoke)',
-                        variable=self.tailnet_var, command=toggle_tailnet).pack(anchor='w', pady=(0, 8))
+                        variable=self.tailnet_var, command=toggle_tailnet).pack(anchor='w', pady=(0, 6))
+        self.swarm_var = tk.StringVar(value='Swarm hosts: 0 / 64 online')
+        tk.Label(panel, textvariable=self.swarm_var, bg=PALE, fg=NAVY, anchor='w',
+                 font=('Segoe UI', 9, 'bold'), padx=8, pady=4).pack(fill='x', pady=(0, 8))
         if hasattr(self, 'routing'):
             self.routing(panel)
         table = tk.Frame(panel)
@@ -176,7 +179,9 @@ class Dashboard:
             def notify(message):
                 if self.events.qsize() < 200:
                     self.events.put(('log', message))
-            with hub.serve(self.directory.own, authorize, notify, describe=self.directory.display_name) as port:
+            with hub.serve(self.directory.own, authorize, notify,
+                           on_start=lambda b: setattr(self, 'broker', b),
+                           describe=self.directory.display_name) as port:
                 own = self.directory.own
                 self.events.put(('ready', f"Listening   /   {own['name']}   /   {own['ip']}:{port}"))
                 self.stop.wait()
@@ -266,6 +271,14 @@ class Dashboard:
                 elif kind == 'error':
                     self.busy = False
                     self.controls()
+        broker = getattr(self, 'broker', None)
+        if broker is not None:
+            items = broker.swarm_summary()
+            if items:
+                summary = ', '.join(f"{name} ({model}{', busy' if busy else ''})" for name, model, busy in items)
+                self.swarm_var.set(f'Swarm hosts: {len(items)} / 64 online  —  {summary}')
+            else:
+                self.swarm_var.set('Swarm hosts: 0 / 64 online  —  Waiting for hosts')
         self.win.after(100,self.tick)
 
     def close(self):

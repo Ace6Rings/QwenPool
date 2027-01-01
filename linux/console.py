@@ -74,10 +74,14 @@ def _print_hosts(bridge):
     return names
 
 
-def session(role, own, peer, real):
+def session(role, own, peer, real, auto_approve=True):
     events, answers, stop = queue.Queue(), queue.Queue(), threading.Event()
+    auto_evt = threading.Event()
+    if role == 'host' and auto_approve:
+        auto_evt.set()
     worker = threading.Thread(target=device_link.start, daemon=True,
-                              args=(role, own, peer, real, True, events, stop, answers, True))
+                              args=(role, own, peer, real, True, events, stop, answers, True,
+                                    auto_evt if role == 'host' else None))
     # During dedicated model setup the worker owns stdin for its private key prompt.
     worker.start()
     failed = False
@@ -119,17 +123,30 @@ def session(role, own, peer, real):
                     print('Usage: /all your prompt')
                     continue
                 if prompt == '/api':
-                    state = 'running' if bridge.is_running() else 'starts on /key'
-                    print(f'Base URL: {bridge.url}  ({state})')
+                    state = 'running' if bridge.is_running() else 'starts on /proxy or /key'
+                    print(f'Swarm Proxy Base URL: {bridge.url}  ({state})')
+                    print('  0. Swarm auto-router  (qwenpool/auto)')
                     names = _print_hosts(bridge)
-                    model = selected or (names[0] if names else 'coordinator/local-model')
-                    print(f'curl {bridge.url}/chat/completions -H "Authorization: Bearer <KEY>" -H "Content-Type: application/json" -d \'{{"model":"{model}","messages":[{{"role":"user","content":"Hi"}}]}}\'')
+                    print(f'curl {bridge.url}/chat/completions -H "Authorization: Bearer <KEY>" -H "Content-Type: application/json" -d \'{{"model":"qwenpool/auto","messages":[{{"role":"user","content":"Hi"}}]}}\'')
+                    continue
+                if prompt == '/proxy' or prompt.startswith('/proxy '):
+                    arg = prompt[6:].strip()
+                    try:
+                        if arg == 'stop':
+                            bridge.stop_proxy()
+                            print('Swarm proxy stopped. Keys remain ready.')
+                        else:
+                            port = int(arg) if arg else None
+                            url = bridge.start_proxy(port=port)
+                            print(f'Swarm proxy running on {url} (use qwenpool/auto or any listed host ID)')
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        print(clean(exc))
                     continue
                 if prompt == '/key' or prompt.startswith('/key '):
                     label_name = prompt[4:].strip()
                     try:
                         label, key = bridge.issue(name=label_name)
-                        print(f'Local API ({bridge.url}) for all session hosts until disconnect.')
+                        print(f'Swarm proxy ({bridge.url}) — unlimited full-swarm access (includes qwenpool/auto).')
                         print(f'Key ID: {label}')
                         print('Copy once:', key)
                         del key
@@ -202,6 +219,8 @@ def session(role, own, peer, real):
                     if pending_replies == 0:
                         if not prompt_user():
                             return 0
+                elif kind == 'auto_approved' and role == 'host':
+                    print('Auto-approved incoming request.', flush=True)
                 elif kind == 'review' and role == 'host':
                     print('\nReview this entire request before running it.')
                     print(clean(text))
@@ -209,7 +228,7 @@ def session(role, own, peer, real):
                 elif kind in ('ready', 'reply') and role == 'user':
                     print(('Assistant > ' if kind == 'reply' else '') + clean(text))
                     if kind == 'ready':
-                        print('/hosts | /use N | /all PROMPT | /refresh | /api | /key [NAME] | /keys | /revoke ID | /revoke-all | /new | /exit')
+                        print('/hosts | /use N | /all PROMPT | /refresh | /proxy [PORT|stop] | /api | /key [NAME] | /keys | /revoke ID | /revoke-all | /new | /exit')
                         if bridge:
                             names = _print_hosts(bridge)
                     if not prompt_user():
@@ -266,15 +285,12 @@ def client(role):
                 continue
             store.remember(own, peer, role)
         if role == 'host':
-            choice = input('Model: Enter for simulation, R for dedicated llama.cpp, Q to cancel > ').strip().lower()
-            if choice not in ('', 'r'):
+            choice = input('Model: Enter for simulation, R for dedicated llama.cpp, M for manual prompt review, Q to cancel > ').strip().lower()
+            if choice not in ('', 'r', 'm'):
                 continue
-            if not confirm(f'Register with {describe(peer)} and review each request?'):
-                continue
-            print('Ctrl+C stops hosting. To revoke a saved decision, reopen the launcher and use revoke N.')
-            return session(role, own, peer, choice == 'r')
-        if confirm(f'Connect to {describe(peer)}? The coordinator and host can read your prompts.'):
-            return session(role, own, peer, False)
+            print('Ctrl+C stops hosting.')
+            return session(role, own, peer, choice == 'r', auto_approve=(choice != 'm'))
+        return session(role, own, peer, False)
 
 
 def main(role):

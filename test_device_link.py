@@ -58,6 +58,28 @@ class SessionTest(unittest.TestCase):
             db.return_value.trusted.return_value = True
             self.assertEqual(directory.authorize('100.64.0.2', 'user'), 'b')
 
+    def test_host_loop_auto_approve(self):
+        from unittest.mock import Mock
+        worker = Mock()
+        pending = [{'id': 'job-1', 'request': {'messages': [{'role': 'user', 'content': 'hi'}]}}]
+        def state():
+            return {'pending': pending[0] if pending else None}
+        def approve(payload):
+            pending.clear()
+        worker.state.side_effect = state
+        worker.approve.side_effect = approve
+        stop = threading.Event()
+        auto = threading.Event()
+        auto.set()
+        emitted = []
+        def emit(kind, val):
+            emitted.append((kind, val))
+            if kind == 'auto_approved':
+                stop.set()
+        link.host_loop(worker, lambda: True, emit, stop, queue.Queue(), auto_approve=auto)
+        worker.approve.assert_called_once_with({'id': 'job-1', 'allow': True})
+        self.assertEqual(emitted, [('auto_approved', 'job-1')])
+
     @patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8'))
     @patch.object(wire, 'WIRE', 0)
     def test_review_and_revoke(self):
