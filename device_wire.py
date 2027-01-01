@@ -94,7 +94,7 @@ def _allowed(request):
                     for row in rows))
 
 
-def _local(request, token):
+def _local(request, token, trace=None):
     if request['action'] == 'models':
         code, raw = pilot.call(GATEWAY, '/v1/models', token)
         if code == 200:
@@ -103,6 +103,7 @@ def _local(request, token):
     else:
         payload = dict(model=request['model'], messages=request['messages'], stream=False)
         code, raw = pilot.call(GATEWAY, '/v1/chat/completions', token, payload, timeout=300)
+        if trace: trace(code)
         if code == 200:
             reply = pool.from_json(raw)['choices'][0]['message']['content']
             if isinstance(reply, str) and token not in reply:

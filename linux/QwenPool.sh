@@ -4,8 +4,8 @@
 # Download the pinned Linux release once. No root or pip required to unpack.
 set -euo pipefail
 umask 077
-version=v0.1.6-rc2.coordinator.1
-hash=6eec2c7fe26225397844ac57e489b15c531376bd4315485d99bd66fde75ca4a1
+version=v0.1.6-rc2.prototype.final
+hash=dfa2fbdf8d9061e684c0e6b6676ad3b0dbf51af44f7ab4d0647277103bfa413a
 url="https://github.com/Ace6Rings/QwenPool/releases/download/$version/QwenPool-Linux.tar.gz"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/qwenpool"
 [[ "$cache" == /* ]] || { echo 'Set an absolute XDG_CACHE_HOME.' >&2; exit 1; }

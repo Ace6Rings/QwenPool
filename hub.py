@@ -133,10 +133,14 @@ class _Coordinator:
             host.pending_caller = None
             host.io.release()
 
-    def handle(self, sock, ip):
+    def handle(self, sock, ip, local_handler=None):
         request = wire._receive(sock, pool.MAX_REQUEST, 15, self.stop)
         if request.get('action') == 'register':
             return self.register(sock, ip, request)
+        with self.lock:
+            host = self.host
+        if local_handler and local_handler(sock,ip,request,host):
+            return
         session = request.pop('session', None) if request.get('action') == 'chat' else None
         if not wire._allowed(request):
             return
@@ -147,8 +151,6 @@ class _Coordinator:
         def caller_valid():
             return self.identity(ip, 'user') == node
 
-        with self.lock:
-            host = self.host
         available = self.current(host) and host.node != node and host.ip != ip
         if request['action'] == 'models':
             result = {'models': [host.model], 'session': host.session} if available else {
@@ -164,19 +166,20 @@ class _Coordinator:
 
 
 @contextlib.contextmanager
-def serve(own, authorize, notify):
+def serve(own, authorize, notify, *, local_handler=None, on_start=None):
     """Accept only tailnet addresses and only dispatch after live role checks."""
     address = own['ip']
     if ipaddress.IPv4Address(address) not in wire.TAIL:
         raise RuntimeError('Coordinator needs a Tailscale IPv4 address.')
     hub = _Coordinator(authorize, notify)
+    if on_start: on_start(hub)
     clients = {}
     guard = threading.Lock()
 
     def worker(client, ip):
         try:
             with client:
-                hub.handle(client, ip)
+                hub.handle(client, ip, local_handler)
         except Exception:
             # Malformed frames, disappearing sockets or identity failures fail closed.
             pass

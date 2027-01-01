@@ -26,6 +26,11 @@ def _address(node):
 def _status():
     if os.name == 'nt':
         cli = Path(os.environ.get('ProgramFiles', r'C:\Program Files'))/'Tailscale'/'tailscale.exe'
+        for root in ('ProgramW6432', 'ProgramFiles(x86)'):
+            if not cli.is_file() and os.environ.get(root):
+                candidate = Path(os.environ[root])/'Tailscale'/'tailscale.exe'
+                if candidate.is_file():
+                    cli = candidate
     else:
         cli = shutil.which('tailscale')
     if not cli:

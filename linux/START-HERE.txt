@@ -11,7 +11,7 @@ If your file manager drops executable permissions, use bash start.sh. Run as you
 Use the same network and coordinator protocol on Linux and Windows. If the coordinator already runs on another computer, leave it running.
 
 * Run ./Host.sh to offer a model. Select the coordinator, verify its address with the admin, approve and register. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. Enter its key only on the host.
-* Run ./User.sh to chat. Choose the same coordinator after the host registers. The host reviews each request. Both coordinator and host can read messages.
+* Run ./User.sh to chat. Choose the same coordinator after the host registers. Separate hosts review requests. The combined Windows Ace host can auto-approve local prompts from approved callers. Reconnect after host changes. Both coordinator and host can read messages.
 * Run ./Coordinator.sh only on the machine administering the pool. It listens on the local Tailscale IPv4 address, TCP 18766. Approve each device separately as Host or Caller. Allow hosts and callers to connect only to the coordinator in the tailnet policy. No direct connection between them is needed.
 
 ## Terminal and desktop

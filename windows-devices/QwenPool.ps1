@@ -1,9 +1,9 @@
 # Windows PowerShell 5.1+ | QwenPool Coordinator
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Host','User','Coordinator','Check')] [string]$Role
+    [Parameter(Mandatory=$true)][ValidateSet('Ace','Host','User','Coordinator','Check')] [string]$Role
 )
 $ErrorActionPreference = 'Stop'
-$expected = 'e72733614aefbf5b14ef1998a662103c4f7d7bad9982c2062747ededea3c98c2'
+$expected = '469e422017e5d0ca8f22eddcdf8ee2ab7448704dbef15bae50c5e393b010978b'
 $archive = Join-Path $PSScriptRoot 'QwenPool-Coordinator.zip'
 function Find-PoolPython {
     foreach ($name in 'py.exe','python.exe') {
@@ -33,6 +33,12 @@ try {
         if (!$python) { throw 'Reopen the launcher after installing Python 3.10 or newer.' }
     }
     $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    foreach ($base in @($env:ProgramW6432, ${env:ProgramFiles(x86)})) {
+        if ($base -and !(Test-Path -LiteralPath $ts)) {
+            $candidate = Join-Path $base 'Tailscale\tailscale.exe'
+            if (Test-Path -LiteralPath $candidate) { $ts = $candidate }
+        }
+    }
     if (!(Test-Path -LiteralPath $ts)) {
         Request-PoolInstall 'Tailscale.Tailscale' 'https://tailscale.com/download/windows'
         if (!(Test-Path -LiteralPath $ts)) { throw 'Finish Tailscale setup and reopen the launcher.' }
@@ -44,7 +50,7 @@ try {
         throw "Package verification failed. Replace $archive with the bundled Coordinator archive"
     }
     Write-Host 'Python and Tailscale found. Release checksum verified.'
-    $mode = @{Coordinator='hub';Host='host-ui';User='devices';Check='check'}[$Role]
+    $mode = @{Ace='ace';Coordinator='hub';Host='host-ui';User='devices';Check='check'}[$Role]
     if ($Role -ne 'Check') {
         while ($true) {
             $status = & $ts status --json | ConvertFrom-Json
@@ -72,7 +78,8 @@ with open(archive,'rb') as src:
             package.extractall(tmp)
         root = pathlib.Path(tmp) / 'QwenPool-0.1.6-rc2'
         try:
-            result = subprocess.run([sys.executable,'-B','-X','utf8','pilot.py',mode],cwd=root)
+            args = ['ace.py'] if mode == 'ace' else ['pilot.py', mode]
+            result = subprocess.run([sys.executable,'-B','-X','utf8',*args],cwd=root)
         except KeyboardInterrupt:
             sys.exit(0)
         sys.exit(result.returncode)

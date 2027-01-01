@@ -73,6 +73,8 @@
     "test_device_wire.py",
     "test_device_link.py",
     "hub.py",
-    "hub_ui.py"
+    "hub_ui.py",
+    "ace.py",
+    "test_ace.py"
   ]
 }

@@ -97,6 +97,8 @@ class Dashboard:
                  font=('Segoe UI', 11, 'bold')).pack(anchor='w')
         tk.Label(panel, text='Hosts provide inference. Callers submit prompts. Both connect here. Approve each role separately.',
                  bg=WHITE, fg=MUTED).pack(anchor='w', pady=(2, 10))
+        if hasattr(self, 'routing'):
+            self.routing(panel)
         table = tk.Frame(panel)
         table.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(table, columns=('IP', 'Network', 'Host', 'Caller'), height=7, selectmode='browse')

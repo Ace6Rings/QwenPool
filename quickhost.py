@@ -69,7 +69,7 @@ def start_host(real=False, shared=False, *, ui_consent=False):
             settings = dict(endpoint=f"http://127.0.0.1:{backend}/v1", model="synthetic-demo",
                             alias="demo", context=8192, max_tokens=512, max_seconds=30, efforts=["off"])
             print("Synthetic demo only. No real inference.")
-        print("One caller can request interactive jobs. Review each request before it uses this PC.")
+        print("One interactive job at a time. Check the host window for approval settings.")
         if shared and not ui_consent:
             print("Shared session. Use a trusted, single-user device.")
         pilot.require(ui_consent is True or input("Allow this PC to process approved prompts for this session? [y/N] ")
