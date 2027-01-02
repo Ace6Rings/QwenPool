@@ -151,10 +151,14 @@ class UpdateVerificationTests(unittest.TestCase):
                                    [dict(name='SHA256SUMS.txt', state='uploaded', size=len(self.manifest),
                                          digest='sha256:'+hashlib.sha256(self.manifest).hexdigest())])
 
+    def tag_ref(self, commit=None, kind='commit'):
+        return dict(ref='refs/tags/' + self.tag,
+                    object=dict(type=kind, sha=commit or self.commit))
+
     def test_matching_prototype_requires_opt_in(self):
         from unittest.mock import patch
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-             patch.object(self.u,'get',side_effect=[dict(sha=self.commit),dict(status='ahead')]) as query, \
+             patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]) as query, \
              patch.object(self.u,'get_manifest',return_value=self.manifest) as fetch:
             self.assertIsNone(self.u.release_link(self.release))
             query.assert_not_called(); fetch.assert_not_called()
@@ -166,7 +170,7 @@ class UpdateVerificationTests(unittest.TestCase):
         import copy
         from unittest.mock import patch
         candidates=[]
-        for changes in (dict(draft=True),dict(tag_name='../other'),dict(target_commitish='main')):
+        for changes in (dict(draft=True),dict(tag_name='../other'),dict(target_commitish=None)):
             candidate=copy.deepcopy(self.release);candidate.update(changes);candidates.append(candidate)
         candidate=copy.deepcopy(self.release);candidate['assets'].pop(0);candidates.append(candidate)
         candidate=copy.deepcopy(self.release);candidate['assets'].append(candidate['assets'][0]);candidates.append(candidate)
@@ -179,13 +183,42 @@ class UpdateVerificationTests(unittest.TestCase):
     def test_source_mismatch_and_old_commit_rejected(self):
         from unittest.mock import patch
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-             patch.object(self.u,'get',return_value=dict(sha='d'*40)), \
+             patch.object(self.u,'get',return_value=self.tag_ref('d'*40)), \
              patch.object(self.u,'get_manifest') as fetch:
             self.assertIsNone(self.u.release_link(self.release,True));fetch.assert_not_called()
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-             patch.object(self.u,'get',side_effect=[dict(sha=self.commit),dict(status='behind')]), \
+             patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='behind')]), \
              patch.object(self.u,'get_manifest') as fetch:
             self.assertIsNone(self.u.release_link(self.release,True));fetch.assert_not_called()
+
+    def test_published_branch_label_with_exact_source_tag(self):
+        from unittest.mock import patch
+        release = dict(self.release, target_commitish='main')
+        with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
+             patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]) as query, \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            self.assertEqual(self.u.release_link(release,True),
+                             ('New verified prototype',self.u.WEB+'/releases/tag/'+self.tag))
+            self.assertEqual(query.call_args_list[0].args[0],
+                             '/git/ref/tags/' + self.tag)
+        with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
+             patch.object(self.u,'get',side_effect=[self.tag_ref('d'*40),dict(status='ahead')]), \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            self.assertIsNone(self.u.release_link(release,True))
+
+    def test_exact_tag_and_bounded_annotated_peel(self):
+        from unittest.mock import patch
+        annot = 'd'*40
+        first = self.tag_ref(annot, 'tag')
+        leaf = dict(sha=annot,object=dict(type='commit',sha=self.commit))
+        with patch.object(self.u,'get',side_effect=[first,leaf]):
+            self.assertEqual(self.u.resolved_tag_commit(self.tag),self.commit)
+        for rows in ([dict(ref='refs/heads/'+self.tag,object=first['object'])],
+                     [self.tag_ref('x'*40)],
+                     [first,dict(sha='e'*40,object=leaf['object'])],
+                     [first,dict(sha=annot,object=first['object'])]):
+            with patch.object(self.u,'get',side_effect=rows):
+                self.assertIsNone(self.u.resolved_tag_commit(self.tag))
 
     def test_manifest_hash_and_corresponding_binary_hashes_required(self):
         import copy,hashlib
@@ -198,7 +231,7 @@ class UpdateVerificationTests(unittest.TestCase):
             if refresh_digest:
                 release['assets'][-1].update(size=len(manifest),digest='sha256:'+hashlib.sha256(manifest).hexdigest())
             with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-                 patch.object(self.u,'get',side_effect=[dict(sha=self.commit),dict(status='ahead')]), \
+                 patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]), \
                  patch.object(self.u,'get_manifest',return_value=manifest):
                 self.assertIsNone(self.u.release_link(release,True))
 

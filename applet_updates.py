@@ -36,6 +36,32 @@ def get_manifest(tag):
         return response.read(65537)
 
 
+def resolved_tag_commit(tag):
+    """Resolve exact GitHub tag refs, never a similarly named branch."""
+    ref = 'refs/tags/' + tag
+    row = get('/git/ref/tags/' + urllib.parse.quote(tag, safe=''))
+    if not isinstance(row, dict) or row.get('ref') != ref:
+        return None
+    obj = row.get('object')
+    seen = set()
+    for _ in range(5):
+        if not isinstance(obj, dict):
+            return None
+        sha = obj.get('sha')
+        if not isinstance(sha, str) or not re.fullmatch(SHA, sha) or sha in seen:
+            return None
+        seen.add(sha)
+        if obj.get('type') == 'commit':
+            return sha
+        if obj.get('type') != 'tag':
+            return None
+        row = get('/git/tags/' + sha)
+        if not isinstance(row, dict) or row.get('sha') != sha:
+            return None
+        obj = row.get('object')
+    return None
+
+
 def release_link(release, include_prereleases=False):
     """Reject partial, stale or source-mismatched releases before advertising.
 
@@ -49,7 +75,7 @@ def release_link(release, include_prereleases=False):
     tag, commit = release.get('tag_name'), release.get('target_commitish')
     if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', tag):
         return None
-    if not isinstance(commit, str) or not re.fullmatch(SHA, commit) or commit == COMMIT:
+    if not isinstance(commit, str) or not commit or len(commit) > 256:
         return None
     try:
         published = datetime.fromisoformat(release['published_at'].replace('Z','+00:00'))
@@ -75,9 +101,12 @@ def release_link(release, include_prereleases=False):
         return None
     # The exact tag must resolve to the declared commit, and installed builds
     # must not be offered older or unrelated source history.
-    tag_commit = get('/commits/' + urllib.parse.quote(tag, safe='')).get('sha')
-    if tag_commit != commit:
+    tag_commit = resolved_tag_commit(tag)
+    if not tag_commit or tag_commit == COMMIT or (re.fullmatch(SHA, commit) and tag_commit != commit):
         return None
+    # GitHub may report the original branch label even for a pre-existing tag.
+    # The exact tag, manifest and installed ancestry determine source identity.
+    commit = tag_commit
     if COMMIT and (not re.fullmatch(SHA, COMMIT) or get('/compare/' + COMMIT + '...' + commit).get('status') != 'ahead'):
         return None
     manifest = get_manifest(tag)
