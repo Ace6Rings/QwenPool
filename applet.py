@@ -40,24 +40,26 @@ import supervisor
 import tray
 
 
-# T3 Code dark obsidian design tokens
-BG_APP = '#09090b'
-BG_SIDEBAR = '#0f0f12'
-BG_CARD = '#141418'
-BG_INPUT = '#1a1a1f'
-BG_HOVER = '#222228'
-BORDER = '#27272a'
-TEXT = '#f4f4f5'
-TEXT_MUTED = '#a1a1aa'
-TEXT_DIM = '#71717a'
-BTN_PRIMARY = '#f4f4f5'
-BTN_PRIMARY_FG = '#09090b'
-BTN_PRIMARY_HOVER = '#e4e4e7'
-BTN_GHOST = '#1c1c21'
-BTN_GHOST_FG = '#e4e4e7'
-GREEN = '#22c55e'
-AMBER = '#f59e0b'
-RED = '#ef4444'
+# Original editor-inspired palette. System fonts and native controls; no assets.
+BG_APP = '#14171d'
+BG_SIDEBAR = '#191e26'
+BG_CARD = '#1b2029'
+BG_INPUT = '#11151a'
+BG_HOVER = '#2a3443'
+BG_SELECTED = '#28374d'
+BORDER = '#34404e'
+ACCENT = '#8db8ff'
+TEXT = '#eef1f6'
+TEXT_MUTED = '#b0bccb'
+TEXT_DIM = '#94a2b4'
+BTN_PRIMARY = '#aec8ff'
+BTN_PRIMARY_FG = '#101722'
+BTN_PRIMARY_HOVER = '#d0dfff'
+BTN_GHOST = '#222a36'
+BTN_GHOST_FG = '#e6edf7'
+GREEN = '#69d69b'
+AMBER = '#ffc76b'
+RED = '#ff9299'
 
 STATE_COLORS = {
     'idle': TEXT_DIM,
@@ -149,6 +151,7 @@ def _flat_btn(parent, text, command, *, primary=False, danger=False, font=None, 
         activebackground=abg, activeforeground=afg,
         disabledforeground=TEXT_DIM,
         relief='flat', bd=0, highlightthickness=1, highlightbackground=BORDER,
+        highlightcolor=ACCENT, takefocus=True,
         cursor='hand2', font=font, padx=padx, pady=pady,
     )
 
@@ -340,33 +343,35 @@ class QwenPoolApplet:
 
         tk.Frame(sidebar, bg=BORDER, height=1).pack(fill='x')
 
-        # Independent Role Tabs (all 3 can stay online concurrently!)
+        # Actual buttons support Tab / Space, and text state does not rely on color.
         role_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=12)
         role_wrap.pack(fill='x')
-        tk.Label(role_wrap, text='ROLES  (RUN ALL 3 AT ONCE)', bg=BG_SIDEBAR, fg=TEXT_DIM,
-                 font=(self.mono_font, 7, 'bold')).pack(anchor='w', pady=(0, 6))
+        tk.Label(role_wrap, text='WORKSPACE', bg=BG_SIDEBAR, fg=TEXT_DIM,
+                 font=(self.ui_font, 8, 'bold')).pack(anchor='w', pady=(0, 5))
+        tk.Label(role_wrap, text='Roles can run independently.', bg=BG_SIDEBAR,
+                 fg=TEXT_MUTED, font=(self.ui_font, 8)).pack(anchor='w', pady=(0, 9))
         self.role_btns = {}
         self.role_dots = {}
         for key, label, desc in (
-            ('user', 'Caller API', 'Keys & analytics'),
-            ('host', 'Host Model', 'Serve the swarm'),
-            ('coordinator', 'Coordinator', 'Owner admin'),
+            ('user', 'Caller API', 'Keys & routing'),
+            ('host', 'Host Model', 'Serve & review jobs'),
+            ('coordinator', 'Coordinator', 'Optional owner admin'),
         ):
-            row = tk.Frame(role_wrap, bg=BG_SIDEBAR, cursor='hand2',
-                           highlightbackground=BORDER, highlightthickness=1, padx=10, pady=7)
-            row.pack(fill='x', pady=(0, 6))
-            dot = tk.Label(row, text='●', bg=BG_SIDEBAR, fg=TEXT_DIM, font=(self.ui_font, 9))
-            dot.pack(side='left', padx=(0, 8))
-            col = tk.Frame(row, bg=BG_SIDEBAR)
-            col.pack(side='left', fill='x', expand=True)
-            t = tk.Label(col, text=label, bg=BG_SIDEBAR, fg=TEXT, font=(self.ui_font, 9, 'bold'), anchor='w')
-            t.pack(fill='x')
-            s = tk.Label(col, text=desc, bg=BG_SIDEBAR, fg=TEXT_DIM, font=(self.mono_font, 7), anchor='w')
-            s.pack(fill='x')
-            for w in (row, dot, col, t, s):
-                w.bind('<Button-1>', lambda _e, k=key: self.switch_role(k))
-            self.role_btns[key] = (row, col, t, s)
-            self.role_dots[key] = dot
+            row = tk.Frame(role_wrap, bg=BG_SIDEBAR)
+            row.pack(fill='x', pady=(0, 5))
+            btn = tk.Button(row, text=label+'\n'+desc, anchor='w', justify='left',
+                            command=lambda k=key: self.switch_role(k),
+                            bg=BG_SIDEBAR, fg=TEXT, activebackground=BG_HOVER,
+                            activeforeground=TEXT, highlightbackground=BG_SIDEBAR,
+                            highlightcolor=ACCENT, highlightthickness=1,
+                            relief='flat', bd=0, takefocus=True, cursor='hand2',
+                            font=(self.ui_font, 9), padx=8, pady=5)
+            btn.pack(side='left', fill='x', expand=True)
+            state = tk.Label(row, text='Idle', width=9, anchor='e',
+                             bg=BG_SIDEBAR, fg=TEXT_DIM, font=(self.ui_font, 8))
+            state.pack(side='right', padx=(3, 0))
+            self.role_btns[key] = btn
+            self.role_dots[key] = state
 
         # This device + Tailscale login card
         dev_wrap = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=12, pady=4)
@@ -467,14 +472,14 @@ class QwenPoolApplet:
                  font=(self.mono_font, 8), anchor='w').pack(side='left', fill='x', expand=True)
         self.update_btn = _flat_btn(status_bar, 'Check updates', self.show_updates, font=(self.ui_font,8), pady=2)
         self.update_btn.pack(side='right', padx=6)
-        tk.Label(status_bar, text='TAILNET AUTO-ALLOW', bg=BG_INPUT, fg=GREEN,
+        tk.Label(status_bar, text='Private tailnet', bg=BG_INPUT, fg=TEXT_MUTED,
                  font=(self.mono_font, 7, 'bold'), padx=6, pady=2).pack(side='right')
 
     def _metric_card(self, parent, col, label, value):
-        card = _card(parent, pad=(12, 9))
-        card.grid(row=0, column=col, sticky='ew', padx=(0 if col == 0 else 8, 0))
+        card = _card(parent, pad=(8, 8))
+        card.grid(row=0, column=col, sticky='ew', padx=(0 if col == 0 else 6, 0))
         tk.Label(card, text=label, bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 7, 'bold')).pack(anchor='w')
+                 font=(self.ui_font, 8)).pack(anchor='w')
         var = tk.StringVar(value=value)
         tk.Label(card, textvariable=var, bg=BG_CARD, fg=TEXT,
                  font=(self.ui_font, 11, 'bold')).pack(anchor='w', pady=(2, 0))
@@ -491,21 +496,21 @@ class QwenPoolApplet:
         metrics.grid(row=0, column=0, sticky='ew', pady=(0, 12))
         for i in range(6):
             metrics.columnconfigure(i, weight=1)
-        self.caller_m_hosts = self._metric_card(metrics, 0, 'SWARM HOSTS', '0')
-        self.caller_m_calling = self._metric_card(metrics, 1, 'CALLING NOW', '0')
-        self.caller_m_reqs = self._metric_card(metrics, 2, 'REQUESTS', '0')
+        self.caller_m_hosts = self._metric_card(metrics, 0, 'Hosts', '0')
+        self.caller_m_calling = self._metric_card(metrics, 1, 'In use', '0')
+        self.caller_m_reqs = self._metric_card(metrics, 2, 'Requests', '0')
         self.caller_m_lat = self._metric_card(metrics, 3, 'AVG LATENCY', '—')
-        self.caller_m_tok = self._metric_card(metrics, 4, 'EST. TOKENS', '0')
-        self.caller_m_err = self._metric_card(metrics, 5, 'ERRORS', '0')
+        self.caller_m_tok = self._metric_card(metrics, 4, 'Est. tokens', '0')
+        self.caller_m_err = self._metric_card(metrics, 5, 'Errors', '0')
 
         # OpenAI Swarm Proxy card
         pcard = _card(frame, pad=(14, 12))
         pcard.grid(row=1, column=0, sticky='ew', pady=(0, 12))
         phdr = tk.Frame(pcard, bg=BG_CARD)
         phdr.pack(fill='x', pady=(0, 8))
-        tk.Label(phdr, text='OPENAI SWARM PROXY  (NO COORDINATOR REQUIRED)', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        self.proxy_status_lbl = tk.Label(phdr, text='○ STOPPED', bg=BG_CARD, fg=TEXT_DIM,
+        tk.Label(phdr, text='1. Connect a coding client', bg=BG_CARD, fg=TEXT,
+                 font=(self.ui_font, 10, 'bold')).pack(side='left')
+        self.proxy_status_lbl = tk.Label(phdr, text='Stopped', bg=BG_CARD, fg=TEXT_DIM,
                                          font=(self.mono_font, 8, 'bold'))
         self.proxy_status_lbl.pack(side='right')
 
@@ -522,32 +527,41 @@ class QwenPoolApplet:
         self.url_copy_btn.pack(side='right')
 
         prow = tk.Frame(pcard, bg=BG_CARD)
-        prow.pack(fill='x')
+        prow.pack(fill='x', pady=(0, 8))
         tk.Label(prow, text='MODEL ID', width=9, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(side='left')
         ment = ttk.Entry(prow, style='Dark.TEntry', width=18, font=(self.mono_font, 9))
         ment.insert(0, caller_api.AUTO_MODEL)
         ment.configure(state='readonly')
-        ment.pack(side='left', padx=(6, 12))
-        tk.Label(prow, text='BIND', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        self.bind_combo = ttk.Combobox(prow, textvariable=self.caller_proxy_bind, values=['127.0.0.1'],
-                                       state='readonly', style='Dark.TCombobox', width=15, font=(self.mono_font, 9))
-        self.bind_combo.pack(side='left', padx=(6, 10))
-        tk.Label(prow, text='PORT', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
-        ttk.Entry(prow, textvariable=self.caller_proxy_port, style='Dark.TEntry', width=7,
-                  font=(self.mono_font, 9)).pack(side='left', padx=(6, 10))
+        ment.pack(side='left', fill='x', expand=True, padx=6)
         _flat_btn(prow, 'Refresh swarm', self.refresh_direct_swarm,
                   font=(self.ui_font, 8), padx=10, pady=3).pack(side='right')
+
+        network = tk.Frame(pcard, bg=BG_CARD)
+        network.pack(fill='x')
+        tk.Label(network, text='BIND', width=9, anchor='w', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        self.bind_combo = ttk.Combobox(network, textvariable=self.caller_proxy_bind,
+                                       values=['127.0.0.1'], state='readonly',
+                                       style='Dark.TCombobox', width=13,
+                                       font=(self.mono_font, 9))
+        self.bind_combo.pack(side='left', padx=(6, 14))
+        tk.Label(network, text='PORT', bg=BG_CARD, fg=TEXT_DIM,
+                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        ttk.Entry(network, textvariable=self.caller_proxy_port, style='Dark.TEntry',
+                  width=7, font=(self.mono_font, 9)).pack(side='left', padx=6)
 
         # API Key Generator card
         gcard = _card(frame, pad=(14, 12))
         gcard.grid(row=2, column=0, sticky='ew', pady=(0, 12))
-        tk.Label(gcard, text='GENERATE API KEY  (UNLIMITED FULL-SWARM ACCESS)', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 8))
+        tk.Label(gcard, text='2. Create a session key', bg=BG_CARD, fg=TEXT,
+                 font=(self.ui_font, 10, 'bold')).pack(anchor='w', pady=(0, 8))
+        tk.Label(gcard, text='Revoke the key to disable it; keys are cleared when this caller session ends.',
+                 bg=BG_CARD, fg=TEXT_MUTED, font=(self.ui_font, 8), anchor='w').pack(fill='x', pady=(0, 5))
         grow = tk.Frame(gcard, bg=BG_CARD)
         grow.pack(fill='x')
+        tk.Label(grow, text='Key label', bg=BG_CARD, fg=TEXT_MUTED,
+                 font=(self.ui_font, 8)).pack(side='left', padx=(0, 6))
         ttk.Entry(grow, textvariable=self.caller_key_label, style='Dark.TEntry',
                   font=(self.ui_font, 9)).pack(side='left', fill='x', expand=True, padx=(0, 10))
         self.gen_key_btn = _flat_btn(grow, 'Generate API key', self.generate_api_key,
@@ -557,8 +571,8 @@ class QwenPoolApplet:
         # Active Keys table
         kcard = _card(frame, pad=(14, 12))
         kcard.grid(row=3, column=0, sticky='nsew', pady=(0, 10))
-        tk.Label(kcard, text='ACTIVE API KEYS', bg=BG_CARD, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(anchor='w', pady=(0, 6))
+        tk.Label(kcard, text='3. Manage active keys', bg=BG_CARD, fg=TEXT,
+                 font=(self.ui_font, 10, 'bold')).pack(anchor='w', pady=(0, 6))
         self.keys_tree = ttk.Treeview(kcard, columns=('id', 'access', 'uses', 'time'),
                                       selectmode='browse', style='Dark.Treeview', height=6)
         self.keys_tree.heading('#0', text='Label')
@@ -583,7 +597,7 @@ class QwenPoolApplet:
         # Snippets row
         srow = tk.Frame(frame, bg=BG_APP)
         srow.grid(row=4, column=0, sticky='ew')
-        tk.Label(srow, text='SNIPPETS', bg=BG_APP, fg=TEXT_DIM,
+        tk.Label(srow, text='Client setup', bg=BG_APP, fg=TEXT_DIM,
                  font=(self.mono_font, 8, 'bold')).pack(side='left', padx=(0, 8))
         bc = _flat_btn(srow, 'Copy cURL', lambda: self._copy(_curl_snippet(self._current_url()), bc, 'Copy cURL'),
                        font=(self.ui_font, 8), padx=9, pady=4)
@@ -606,14 +620,14 @@ class QwenPoolApplet:
         metrics.grid(row=0, column=0, sticky='ew', pady=(0, 12))
         for i in range(4):
             metrics.columnconfigure(i, weight=1)
-        self.host_m_status = self._metric_card(metrics, 0, 'HOST STATUS', 'Idle')
-        self.host_m_reqs = self._metric_card(metrics, 1, 'REQUESTS SERVED', '0')
+        self.host_m_status = self._metric_card(metrics, 0, 'Host status', 'Idle')
+        self.host_m_reqs = self._metric_card(metrics, 1, 'Requests', '0')
         self.host_m_lat = self._metric_card(metrics, 2, 'AVG LATENCY', '—')
-        self.host_m_model = self._metric_card(metrics, 3, 'SELECTED MODEL', model_host.label(self.host_options)[:20])
+        self.host_m_model = self._metric_card(metrics, 3, 'Model', model_host.label(self.host_options)[:20])
 
         opts = _card(frame, pad=(12, 10))
         opts.grid(row=1, column=0, sticky='ew', pady=(0, 12))
-        ttk.Checkbutton(opts, text='Auto-approve incoming prompts (zero clicks)',
+        ttk.Checkbutton(opts, text='Auto-approve incoming prompts',
                         variable=self.auto_approve_var, style='Dark.TCheckbutton',
                         command=self._toggle_auto_approve).pack(side='left')
         _flat_btn(opts, 'Select models', self.open_model_selector,
@@ -622,8 +636,8 @@ class QwenPoolApplet:
         log_card.grid(row=2, column=0, sticky='nsew')
         log_hdr = tk.Frame(log_card, bg=BG_SIDEBAR, padx=12, pady=6)
         log_hdr.pack(fill='x')
-        tk.Label(log_hdr, text='HOST ACTIVITY & REQUEST STREAM  (DIRECT TCP 18768)', bg=BG_SIDEBAR, fg=TEXT_DIM,
-                 font=(self.mono_font, 8, 'bold')).pack(side='left')
+        tk.Label(log_hdr, text='Host activity  /  Request stream', bg=BG_SIDEBAR, fg=TEXT,
+                 font=(self.ui_font, 10, 'bold')).pack(side='left')
         self.host_log = ScrolledText(log_card, bg=BG_CARD, fg=TEXT, insertbackground=TEXT,
                                      font=(self.mono_font, 9), relief='flat', bd=0,
                                      padx=12, pady=10, wrap='word', state='disabled')
@@ -721,31 +735,29 @@ class QwenPoolApplet:
 
     def _apply_role_view(self):
         role = self.active_role
-        for key, (row, col, t, s) in self.role_btns.items():
-            bg = BG_INPUT if key == role else BG_SIDEBAR
-            fg = TEXT if key == role else TEXT_MUTED
-            for w in (row, col, t, s):
-                w.configure(bg=bg)
-            t.configure(fg=fg)
-            self.role_dots[key].configure(bg=bg)
+        for key, btn in self.role_btns.items():
+            selected = key == role
+            btn.configure(bg=BG_SELECTED if selected else BG_SIDEBAR,
+                          fg=TEXT if selected else TEXT_MUTED,
+                          highlightbackground=ACCENT if selected else BG_SIDEBAR)
         for f in (self.user_frame, self.host_frame, self.coord_frame):
             f.grid_forget()
         if role == 'user':
             self.user_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Caller API')
-            self.hdr_sub.configure(text='API key generator, swarm proxy & analytics — no coordinator required')
+            self.hdr_sub.configure(text='Connect your coding tools directly to the private swarm.')
             self.primary_btn.configure(text='Start proxy')
         elif role == 'host':
             self.host_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Host Model')
-            self.hdr_sub.configure(text='One-click direct tailnet hosting — zero approvals required')
+            self.hdr_sub.configure(text='Choose your model, control approvals and monitor requests.')
             self.primary_btn.configure(text='Start hosting')
         else:
             self.coord_frame.grid(row=0, column=0, sticky='nsew')
             self.hdr_title.configure(text='Coordinator (Admin)')
             is_owner = bool(self.own and self.own.get('is_owner') is True)
             self.hdr_sub.configure(
-                text='Tailnet owner administration panel (optional — API calls work directly without it)'
+                text='Owner administration is optional; direct API calls work without it.'
                 if (not self.own or is_owner)
                 else 'Restricted: only the Tailscale network owner can run the Coordinator'
             )
@@ -1362,7 +1374,7 @@ class QwenPoolApplet:
             elif kind == 'sup':
                 r, st, detail = data
                 col = STATE_COLORS.get(st, TEXT_DIM)
-                self.role_dots[r].configure(fg=col)
+                self.role_dots[r].configure(fg=col, text=STATE_LABELS.get(st, st.upper()).title())
                 if r == 'host':
                     self.host_m_status.set(STATE_LABELS.get(st, st.upper()).title())
                 if r == self.active_role:
@@ -1430,9 +1442,9 @@ class QwenPoolApplet:
         self.caller_m_err.set(str(bm['errors']))
         self.caller_m_lat.set(f"{bm['avg_latency']:.1f}s" if (bm['requests'] - bm['active']) > 0 else '—')
         if self.bridge and self.bridge.is_running():
-            self.proxy_status_lbl.configure(text=f'● ONLINE  •  {self.bridge.url}', fg=GREEN)
+            self.proxy_status_lbl.configure(text='Online', fg=GREEN)
         else:
-            self.proxy_status_lbl.configure(text='○ STOPPED', fg=TEXT_DIM)
+            self.proxy_status_lbl.configure(text='Stopped', fg=TEXT_DIM)
         self._refresh_keys_table()
 
         # Update sidebar badge + telemetry for active role

@@ -8,6 +8,36 @@ import caller_api
 import supervisor
 
 
+class NavigationViewTests(unittest.TestCase):
+    def test_roles_only_switch_visible_workspace(self):
+        from applet import QwenPoolApplet, BG_SELECTED, BG_SIDEBAR
+        class Widget:
+            def __init__(self):
+                self.config = {}
+                self.visible = False
+            def configure(self, **kw):
+                self.config.update(kw)
+            def grid(self, **kw):
+                self.visible = True
+            def grid_forget(self):
+                self.visible = False
+        app = QwenPoolApplet.__new__(QwenPoolApplet)
+        app.role_btns = {k:Widget() for k in ("user","host","coordinator")}
+        app.user_frame, app.host_frame, app.coord_frame = Widget(), Widget(), Widget()
+        app.hdr_title, app.hdr_sub, app.primary_btn = Widget(), Widget(), Widget()
+        app.own = {"is_owner": False}
+        app._update_coord_buttons = lambda: None
+        app._update_header_buttons = lambda: None
+        # Role changes require no supervisor object, so cannot stop or start any role.
+        for role, view in (("user",app.user_frame),("host",app.host_frame),
+                           ("coordinator",app.coord_frame),("user",app.user_frame)):
+            app.switch_role(role)
+            self.assertEqual(app.active_role,role)
+            self.assertTrue(view.visible)
+            self.assertEqual(sum(f.visible for f in (app.user_frame,app.host_frame,app.coord_frame)),1)
+            for key, button in app.role_btns.items():
+                self.assertEqual(button.config["bg"], BG_SELECTED if key==role else BG_SIDEBAR)
+
 class SupervisorTests(unittest.TestCase):
     def test_auto_reconnect_and_clean_stop(self):
         attempts = []
