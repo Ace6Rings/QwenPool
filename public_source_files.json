@@ -87,6 +87,10 @@
     "applet_updates.py",
     "build_applet.py",
     "test_applet.py",
-    "direct_swarm.py"
+    "direct_swarm.py",
+    ".github/workflows/build-applet.yml",
+    ".github/workflows/draft-prototype.yml",
+    "release_draft.py",
+    "test_release_draft.py"
   ]
 }
