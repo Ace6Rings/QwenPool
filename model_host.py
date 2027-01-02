@@ -17,6 +17,7 @@ import threading
 
 import pool
 import quickhost
+from supervisor import SessionConfigurationError
 
 BASE = Path.home() / 'Documents' / 'Qwen-Strata-Windows-Test'
 PROFILE = BASE / 'dflash2-window-gerber-ab-v1' / 'w8' / 'setup.json'
@@ -136,7 +137,10 @@ def command(opt, folder, key):
 
 @contextlib.contextmanager
 def backend(opt, stop, status):
-    opt.validate()
+    try:
+        opt.validate()
+    except (ValueError, OSError) as exc:
+        raise SessionConfigurationError(str(exc) + " Open Select models to repair settings, then Start hosting.") from None
     if opt.mode == 'demo':
         yield None, None
         return
@@ -144,18 +148,25 @@ def backend(opt, stop, status):
         return quickhost.dedicated_model(opt.port, key, opt.context, opt.tokens, opt.seconds)
     if opt.mode == 'existing':
         status('Checking local server and idle slots…')
-        yield connect(opt.key.strip()), None
+        try:
+            settings = connect(opt.key.strip())
+        except (ValueError, RuntimeError, OSError, http.client.HTTPException, pool.PoolError):
+            raise SessionConfigurationError('Existing server is not ready. Check the selected port, server key, one model and an idle /slots endpoint, then Start hosting.') from None
+        yield settings, None
         return
     with socket.socket() as probe:
         try:
             probe.bind(('127.0.0.1', opt.port))
         except OSError:
-            raise RuntimeError('Port already in use. Choose Existing server or change port.') from None
+            raise SessionConfigurationError('Port already in use. Choose Existing server or change port, then Start hosting.') from None
     root = pool.private_dir(pool.default_state('worker').parent.parent / 'QwenPoolQuick')
     with tempfile.TemporaryDirectory(dir=root) as temp:
         folder = pool.private_dir(temp)
         key = secrets.token_hex(32)
-        cmd, cwd = command(opt, folder, key)
+        try:
+            cmd, cwd = command(opt, folder, key)
+        except (ValueError, TypeError, KeyError, IndexError, OSError):
+            raise SessionConfigurationError("The selected engine profile or executable is unavailable. Open Select models to repair it, then Start hosting.") from None
         status('Loading ' + Path(opt.model).name + ' on localhost…')
         env = os.environ.copy()
         if opt.mode == 'swift':
@@ -163,23 +174,29 @@ def backend(opt, stop, status):
                 'SYSTEMROOT','WINDIR','PATH','COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE',
                 'NUMBER_OF_PROCESSORS','SYSTEMDRIVE','OS'}}
             # Use the profile venv, which already bundles psutil.
-            check = subprocess.run(
-                [cmd[0], '-I', '-c',
-                 "import psutil,sys; sys.exit(1 if any((p.info['name'] or '').lower() == "
-                 "'strata-poly.exe' for p in psutil.process_iter(['name'])) else 0)"],
-                timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            try:
+                check = subprocess.run(
+                    [cmd[0], '-I', '-c',
+                     "import psutil,sys; sys.exit(1 if any((p.info['name'] or '').lower() == "
+                     "'strata-poly.exe' for p in psutil.process_iter(['name'])) else 0)"],
+                    timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            except (OSError, subprocess.TimeoutExpired):
+                raise SessionConfigurationError('Cannot check the Swift engine. Repair the local engine installation, then Start hosting.') from None
             if check.returncode:
-                raise RuntimeError('Check the Strata environment and stop other Strata engines before launching.')
+                raise SessionConfigurationError('Check the Strata environment and stop other Strata engines before launching.')
             if free_gib() < 12:
-                raise RuntimeError('Swift needs at least 12 GiB of free RAM.')
+                raise SessionConfigurationError('Swift needs at least 12 GiB of free RAM. Close unnecessary apps, then Start hosting.')
             for name in ('HOME','USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','TEMP','TMP'):
                 (folder / name).mkdir()
                 env[name] = str(folder / name)
             env.update(DO_NOT_TRACK='1', NO_PROXY='127.0.0.1,localhost')
         with (folder / "startup.log").open("wb") as errors:
-            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=errors,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            try:
+                proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=errors,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            except OSError:
+                raise SessionConfigurationError("Cannot start the selected engine. Check its executable and permissions, then Start hosting.") from None
         guard_stop = threading.Event()
         def monitor():
             low = None
@@ -201,14 +218,14 @@ def backend(opt, stop, status):
             while not stop.is_set():
                 if proc.poll() is not None:
                     if b'WinError 5]' in (folder / "startup.log").read_bytes()[-4096:]:
-                        raise RuntimeError('Windows denied access during server startup. Check engine and folder permissions.')
-                    raise RuntimeError(f'Server exited ({proc.returncode}). Check engine, model and available memory.')
+                        raise SessionConfigurationError('Windows denied access during server startup. Check engine and folder permissions, then Start hosting.')
+                    raise SessionConfigurationError(f'Server exited ({proc.returncode}). Check engine, model and available memory, then Start hosting.')
                 try:
                     settings = connect(key)
                     break
                 except (OSError, RuntimeError, http.client.HTTPException, pool.PoolError) as exc:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(f'Server readiness timed out: {exc}') from None
+                        raise SessionConfigurationError(f'Server readiness timed out: {exc}. Check the engine and Start hosting again.') from None
                     stop.wait(.5)
             else:
                 raise RuntimeError('Model startup cancelled.')

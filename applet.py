@@ -177,6 +177,8 @@ class QwenPoolApplet:
             self.events.put(('host_status', 'Saved engine unavailable. Select models to repair settings.'))
         self.update_target = None
         self.checking_updates = False
+        self.auto_updates = tk.BooleanVar(value=False)
+        self.include_prereleases = tk.BooleanVar(value=False)
         self.allow_tailnet_var = tk.BooleanVar(value=True)
 
         self.own = None
@@ -254,13 +256,19 @@ class QwenPoolApplet:
     def poll_updates(self):
         if self.quitting:
             return
-        self.check_updates(False)
+        if self.auto_updates.get():
+            self.check_updates(False)
         self.win.after(6 * 3600000, self.poll_updates)
+
+    def _clear_update_target(self):
+        self.update_target = None
+        if not self.checking_updates:
+            self.update_btn.configure(text='Check updates')
 
     def show_updates(self):
         if self.update_target:
             title, url = self.update_target
-            if messagebox.askyesno(title, 'Open GitHub to download the applet for your platform? For a workflow build, download the artifact after it finishes and extract it. Quit QwenPool before replacing the executable. Saved engine settings stay on this PC.', parent=self.win):
+            if messagebox.askyesno(title, 'Open GitHub to download the applet for your platform? For a workflow build, download the artifact after it finishes and extract it. Verify the advertised SHA256 checksum. Quit QwenPool before replacing the executable. Saved engine settings stay on this PC.', parent=self.win):
                 webbrowser.open(url)
             self.update_target = None
             self.update_btn.configure(text='Check updates')
@@ -271,13 +279,14 @@ class QwenPoolApplet:
         if self.checking_updates:
             return
         self.checking_updates = True
+        include_prereleases = self.include_prereleases.get()
         self.update_btn.configure(text='Checking...')
         def work():
             try:
-                result = applet_updates.check()
+                result = applet_updates.check(include_prereleases=include_prereleases)
             except Exception:
                 result = ('Check builds on GitHub', applet_updates.BUILDS) if manual else None
-            self.events.put(('updates', (manual, result)))
+            self.events.put(('updates', (manual, include_prereleases, result)))
         threading.Thread(target=work, daemon=True).start()
 
     def _configure_ttk(self):
@@ -391,6 +400,11 @@ class QwenPoolApplet:
         ttk.Checkbutton(foot, text='Auto-reconnect on drop', variable=self.auto_reconnect,
                         style='Sidebar.TCheckbutton',
                         command=self._toggle_auto_reconnect).pack(anchor='w')
+        ttk.Checkbutton(foot, text='Check updates automatically', variable=self.auto_updates,
+                        style='Sidebar.TCheckbutton',
+                        command=lambda: self.check_updates(False) if self.auto_updates.get() else None).pack(anchor='w')
+        ttk.Checkbutton(foot, text='Include prototype releases', variable=self.include_prereleases,
+                        style='Sidebar.TCheckbutton', command=self._clear_update_target).pack(anchor='w')
         if self.tray.available:
             ttk.Checkbutton(foot, text='Keep alive in tray on close', variable=self.close_to_tray,
                             style='Sidebar.TCheckbutton').pack(anchor='w', pady=(2, 0))
@@ -828,10 +842,15 @@ class QwenPoolApplet:
             real_model, ip, port, _busy = target
             return direct_swarm.complete_direct(self.own['ip'], ip, real_model, messages, session_stop, port=port)
 
-        port = int(self.caller_proxy_port.get().strip() or '18767')
-        bind = self.caller_proxy_bind.get().strip() or '127.0.0.1'
-        bridge = caller_api.Bridge({}, complete, session_stop, port=port, bind_host=bind)
-        bridge.start_proxy(bind_host=bind, port=port)
+        try:
+            port = int(self.caller_proxy_port.get().strip() or '18767')
+            if not 0 <= port <= 65535:
+                raise ValueError('Proxy port must be 0-65535.')
+            bind = self.caller_proxy_bind.get().strip() or '127.0.0.1'
+            bridge = caller_api.Bridge({}, complete, session_stop, port=port, bind_host=bind)
+            bridge.start_proxy(bind_host=bind, port=port)
+        except (ValueError, OSError) as exc:
+            raise supervisor.SessionConfigurationError(str(exc) or 'Cannot bind the local proxy. Choose port 0 and try again.') from None
         self.bridge = bridge
         self.events.put(('caller_ready', bridge.url))
         mark_online()
@@ -866,23 +885,32 @@ class QwenPoolApplet:
 
     def _run_host_session(self, session_stop, mark_online):
         opt = self.host_options
+        online = False
         def status(message):
             self.events.put(('host_status', message))
+        def ready():
+            nonlocal online
+            online = True
+            mark_online()
         try:
             with model_host.backend(opt, session_stop, status) as (settings, proc):
                 if not session_stop.is_set():
-                    self._serve_model(session_stop, mark_online, settings, proc, opt)
+                    self._serve_model(session_stop, ready, settings, proc, opt)
         except Exception as exc:
             if not session_stop.is_set():
                 status(str(exc) or type(exc).__name__)
+                if not online and not isinstance(exc, supervisor.SessionConfigurationError):
+                    raise supervisor.SessionConfigurationError('Host failed before becoming ready. Check the Host status, model settings and Tailscale, then Start hosting.') from None
             raise
 
     def _serve_model(self, session_stop, mark_online, settings, proc, opt):
         with quickhost.start_host(real=settings is not None, shared=True, ui_consent=True,
                                   model_settings=settings) as session:
             worker, _, port, token, _, _ = session
-            if port != device_link.PORT or session_stop.is_set():
+            if session_stop.is_set():
                 return
+            if port != device_link.PORT:
+                raise supervisor.SessionConfigurationError('Host listener did not start on the expected local port. Check for another host process, then Start hosting.')
             def valid():
                 if proc is not None and proc.poll() is not None:
                     raise RuntimeError('Local inference process stopped.')
@@ -1283,8 +1311,12 @@ class QwenPoolApplet:
         while not self.events.empty():
             kind, data = self.events.get_nowait()
             if kind == 'updates':
-                manual, result = data
+                manual, requested_prototypes, result = data
                 self.checking_updates = False
+                if requested_prototypes != self.include_prereleases.get():
+                    self.update_target = None
+                    self.update_btn.configure(text='Check updates')
+                    continue
                 self.update_target = result
                 self.update_btn.configure(text=result[0] if result else 'Check updates')
                 if manual:
@@ -1375,6 +1407,8 @@ class QwenPoolApplet:
         self.state_pill.configure(text=STATE_LABELS.get(active_snap['state'], 'IDLE'), fg=col)
         self.uptime_lbl.configure(text=f"UP {supervisor.format_uptime(active_snap['uptime'])}")
         self.retries_lbl.configure(text=f"RETRY {active_snap['reconnects']}")
+        if active_snap['state'] in ('idle', 'error'):
+            self._update_header_buttons()
 
         if self.coord_broker is not None:
             items = self.coord_broker.swarm_summary()

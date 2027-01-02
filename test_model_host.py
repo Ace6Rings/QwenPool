@@ -80,6 +80,34 @@ class HostingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model_host.Options('existing').validate()
 
+    def test_missing_model_stops_without_launch(self):
+        from supervisor import SessionConfigurationError
+        with patch('model_host.subprocess.Popen') as launch:
+            with self.assertRaisesRegex(SessionConfigurationError, 'Select models'):
+                with model_host.backend(model_host.Options('llama'), threading.Event(), lambda _:None):
+                    self.fail('Invalid configuration must not yield a backend')
+            launch.assert_not_called()
+
+    def test_existing_server_not_ready_is_actionable(self):
+        from supervisor import SessionConfigurationError
+        with patch('quickhost.dedicated_model',side_effect=RuntimeError('invalid key')), \
+             patch('model_host.subprocess.Popen') as launch:
+            with self.assertRaisesRegex(SessionConfigurationError, 'Existing server is not ready'):
+                with model_host.backend(model_host.Options('existing',key='sample'),threading.Event(),lambda _:None):
+                    self.fail('Unready backend must not yield')
+            launch.assert_not_called()
+
+    def test_occupied_backend_port_never_launches(self):
+        from supervisor import SessionConfigurationError
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, \
+             patch('model_host.socket.socket') as sock, patch('model_host.subprocess.Popen') as launch:
+            model=Path(temp)/'model.gguf';model.touch()
+            sock.return_value.__enter__.return_value.bind.side_effect=OSError('busy')
+            with self.assertRaisesRegex(SessionConfigurationError, 'Port already in use'):
+                with model_host.backend(model_host.Options('llama',str(model),__file__),threading.Event(),lambda _:None):
+                    self.fail('Busy port must not yield')
+            launch.assert_not_called()
+
     def test_llama_launch_and_cleanup(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, patch.dict(os.environ, LOCALAPPDATA=temp), \
                 patch('model_host.subprocess.Popen') as launch, patch('quickhost.dedicated_model', return_value={}):

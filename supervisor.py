@@ -5,6 +5,10 @@ import threading
 import time
 
 
+class SessionConfigurationError(RuntimeError):
+    """A local setup problem that requires an explicit new Start attempt."""
+
+
 class SessionSupervisor:
     """Keeps a QwenPool session alive with exponential backoff and live telemetry."""
 
@@ -125,6 +129,7 @@ class SessionSupervisor:
 
                 attempt_started = time.monotonic()
                 had_error = False
+                needs_setup = False
                 err_msg = None
 
                 def mark_online():
@@ -140,6 +145,7 @@ class SessionSupervisor:
                     self.runner(session_stop, mark_online, *args, **kwargs)
                 except Exception as exc:
                     had_error = True
+                    needs_setup = isinstance(exc, SessionConfigurationError)
                     err_msg = str(exc) or type(exc).__name__
                 finally:
                     session_stop.set()
@@ -155,7 +161,7 @@ class SessionSupervisor:
                     backoff = self.min_backoff
 
                 with self._lock:
-                    should_retry = self.auto_reconnect
+                    should_retry = self.auto_reconnect and not needs_setup
                 if not should_retry:
                     self._set_state('error' if had_error else 'idle', err_msg)
                     break
