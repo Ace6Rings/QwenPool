@@ -65,6 +65,108 @@ class FleetSuite(unittest.TestCase):
     def setUp(self):
         self.f=Fleet();self.f.project("fixture")
     def tearDown(self):self.f.close()
+    def queue_fixture(self,model,created):
+        # Deterministic metadata-only queue entry: no private data or dispatch.
+        c=self.f.c;req=request("qwenpool/"+model,max_tokens=16);jid=str(uuid.uuid4())
+        c.jobs[jid]={"id":jid,"project":"fixture","state":"queued","created":created,
+                     "cancel":False,"error":"","lane":pool.lane_for(req["model"]),
+                     "requirements":c.requirements(req),"caller_id":None}
+        return jid,req
+
+    def test_compatible_spare_preserves_priority_without_overreservation(self):
+        f=self.f;c=f.c
+        c.set_policy({"reserved_critical_slots":0,"owner_confirmed":True})
+        _,fast=f.add("fast",100,["interactive","critical"])
+        _,slow=f.add("slow",90,["interactive","critical"])
+        with c.lock:
+            older,oreq=self.queue_fixture("critical",1)
+            constrained,creq=self.queue_fixture("fast",2)
+            # Both are eligible for the older critical request; the newer
+            # explicit alias can claim fast only while slow remains available.
+            self.assertIs(c.allocate("fixture",constrained,creq),fast)
+            self.assertIs(c.allocate("fixture",older,oreq),slow)
+            self.assertNotEqual(fast.reserved,slow.reserved)
+            later,lreq=self.queue_fixture("auto",3)
+            self.assertIsNone(c.allocate("fixture",later,lreq))
+
+    def test_critical_virtual_claim_keeps_materially_faster_worker(self):
+        f=self.f;c=f.c
+        _,fast=f.add("fast",100,["interactive","critical"])
+        _,slow=f.add("slow",10,["interactive","critical"])
+        with c.lock:
+            older,oreq=self.queue_fixture("critical",1)
+            # Use long enough output so the throughput difference is material.
+            c.jobs[older]["requirements"]["output"]=1024
+            later,lreq=self.queue_fixture("fast",2)
+            self.assertIsNone(c.allocate("fixture",later,lreq))
+            other,req=self.queue_fixture("slow",3)
+            self.assertIs(c.allocate("fixture",other,req),slow)
+            self.assertIs(c.allocate("fixture",older,oreq),fast)
+
+    def test_priority_matching_never_steals_only_compatible_worker(self):
+        f=self.f;c=f.c
+        c.set_policy({"reserved_critical_slots":0,"owner_confirmed":True})
+        _,fast=f.add("fast",100,["interactive","critical"])
+        _,bulk=f.add("bulkOnly",20,["bulk"])
+        with c.lock:
+            old,oreq=self.queue_fixture("critical.fast",1)
+            later,lreq=self.queue_fixture("auto",2)
+            self.assertIsNone(c.allocate("fixture",later,lreq))
+            # A different lane/alias with no overlap remains serviceable.
+            spare,sreq=self.queue_fixture("bulk.bulkOnly",3)
+            self.assertIs(c.allocate("fixture",spare,sreq),bulk)
+            c.jobs[old]["cancel"]=True
+            self.assertIs(c.allocate("fixture",later,lreq),fast)
+
+    def test_reserved_but_not_dispatched_is_not_a_second_virtual_claim(self):
+        f=self.f;c=f.c
+        _,first=f.add("first",100,["interactive"])
+        _,second=f.add("second",20,["interactive"])
+        with c.lock:
+            older,oreq=self.queue_fixture("auto",1)
+            self.assertIs(c.allocate("fixture",older,oreq),first)
+            # Real reservation exists, but job is still in queued state until
+            # its per-project dispatch fence. Do not reserve second again.
+            self.assertEqual(c.jobs[older]["state"],"queued")
+            later,lreq=self.queue_fixture("auto",2)
+            self.assertIs(c.allocate("fixture",later,lreq),second)
+
+    def test_loopback_spare_gateway_while_earlier_handler_is_delayed(self):
+        f=self.f;c=f.c
+        f.add("fast",100,["interactive","critical"])
+        f.add("slow",20,["interactive","critical"])
+        h=server(c,"gateway");f.servers.append(h)
+        entered=threading.Event();release=threading.Event()
+        def blocked(jid):
+            entered.set()
+            if not release.wait(8):raise AssertionError("fixture release timed out")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            elder=ex.submit(c.run_job,"fixture",request("qwenpool/critical",max_tokens=16),on_admitted=blocked,wait_timeout=8)
+            try:
+                self.assertTrue(entered.wait(3))
+                newest=ex.submit(call_http,h.server_port,"POST","/v1/chat/completions",request("qwenpool/slow",max_tokens=16),token=f.projects["fixture"]["token"])
+                status,raw,_=newest.result(timeout=5)
+                self.assertEqual(status,200)
+                self.assertEqual(json.loads(raw)["choices"][0]["message"]["content"],"slow")
+                # Still queued; there was no execution or priority theft.
+                self.assertFalse(elder.done())
+            finally:
+                release.set()
+            elder.result(timeout=5)
+        jobs=c.state()["jobs"]
+        self.assertEqual(len([j for j in jobs if j["state"]=="done"]),2)
+        for job in jobs:
+            self.assertEqual(job["dispatch_attempts"],1)
+            self.assertGreaterEqual(job["queue_wait_seconds"],0)
+            self.assertGreaterEqual(job["dispatch_ack_seconds"],0)
+            self.assertGreaterEqual(job["turnaround_seconds"],job["queue_wait_seconds"])
+        _,stamp=c.auth_project("Bearer "+f.projects["fixture"]["token"],with_epoch=True)
+        caller_jobs=c.caller_state("fixture",stamp)["jobs"]
+        self.assertEqual(len(caller_jobs),1)
+        self.assertEqual(caller_jobs[0]["dispatch_attempts"],1)
+        self.assertNotIn("requirements",caller_jobs[0])
+        self.assertNotIn("caller_id",caller_jobs[0])
+
     def test_eight_workers_parallel_and_queued_critical_precedence(self):
         f=self.f
         f.c.set_policy({'reserved_critical_slots':0,'owner_confirmed':True})
@@ -149,7 +251,12 @@ class FleetSuite(unittest.TestCase):
         self.assertEqual(f.workers["broken"].status()["state"],"paused")
         f.c.ping(f.nodes["broken"]);f.job("auto","fallback-next",max_tokens=16);self.assertEqual(f.got("fallback-next")[0],"fallback")
         f.workers["broken"].resume({"session":True,"minutes":1,"approve_all":True});f.c.ping(f.nodes["broken"])
-        f.job("auto","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
+        # Explicitly retry the restored worker; the completed fallback can
+        # legitimately win auto routing on its observed latency.
+        result,_=f.job("broken","retry-explicit",max_tokens=16)
+        self.assertEqual(f.got("retry-explicit")[0],"broken")
+        self.assertEqual(result["choices"][0]["message"]["content"],"recovered")
+        self.assertEqual(len(calls),2)
         n.local_rpc=original;f.c.ping(n)
         wait(lambda: f.c.status(n)=="online")
         # Route explicitly to the newly restored host. Other peers have live

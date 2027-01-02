@@ -121,6 +121,15 @@ class Suite(unittest.TestCase):
         fast=self.worker("fast",100,backend,efforts=())
         self.online(slow);self.online(fast);c,_=self.coordinator([("A",slow),("B",fast)])
         c.run_job("fixture",request(reasoning_effort="high"));self.assertEqual(got,[("reason","high")])
+    def test_json_rejects_duplicate_keys_and_overflow(self):
+        for raw in (b'{"model":"a","model":"b"}',b'{"nested":{"x":1,"x":2}}',
+                    b'{"weight":1e999}',b'{"weight":-1e999}',b'{"weight":NaN}'):
+            with self.subTest(raw=raw),self.assertRaisesRegex(pool.PoolError,"Malformed JSON"):
+                pool.from_json(raw)
+            with self.subTest(raw=raw),self.assertRaisesRegex(pool.PoolError,"Malformed JSON"):
+                pool.from_request_json(raw)
+        self.assertEqual(pool.from_json(b'{"value": 1.25e-4, "nested": {"x":1}}'),{"value":.000125,"nested":{"x":1}})
+
     def test_body_capacity_reserves_queued_input_and_releases_after_job(self):
         entered=threading.Event();release=threading.Event()
         def backend(*_):
