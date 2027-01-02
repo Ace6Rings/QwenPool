@@ -1,4 +1,31 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
+# QwenPool | Start here
+
+For the current peer-to-peer prototype, use the standalone Applet and the host/caller quick start in [README.md](README.md). A coordinator is optional for administration; it is not required for direct inference. Use only trusted approved participants in a private Tailscale network, and start with the synthetic demo. Cross-PC real inference has not yet been qualified.
+
+## Historical coordinator-only Windows preview (legacy)
+
+The instructions below apply to the older coordinator relay and its matching legacy release, not the current Applet.
+
+Use the same Coordinator build on three separate trusted Windows PCs. Extract the outer ZIP on each PC. Leave the inner ZIP intact. The launchers check Python 3.10+ with Tk and Tailscale. The older Devices release cannot join this build. Previous direct pair approvals are ignored.
+
+## First connection
+
+1. **Coordinator** — run Coordinator.cmd and leave it open. This is the only desktop role listening on Tailscale TCP 18766. The dashboard shows the address, device list and activity. The source launcher equivalent is C.
+2. **Network admin** — invite each participant to the same tailnet and approve their device in Tailscale. Permit TCP 18766 from each approved host and caller to the coordinator only. No host-to-caller rule or public port is needed. Check the coordinator firewall if registration fails. Keep host and caller on separate devices.
+3. **Coordinator** — refresh the list, verify the device ID, select the machine and its role (Host or Caller), then Approve. Approvals persist independently for each role. Deny blocks a device for that role. Revoke withdraws its approval. Removing a machine from Tailscale also cuts network access.
+4. **Host** — run Host.cmd (H), choose the coordinator, verify its address with the admin, then Approve & remember and Register model. Leave the window open. The default model gives a simulated reply. Real llama.cpp needs a separate dedicated keyed loopback server with /slots. Enter the backend key only on the host.
+5. **Caller** — run User.cmd (J), approve the same coordinator and choose Connect after the host registers. Send a short message. The host reviews each request. Type /new to clear the chat history.
+
+## Session behavior
+
+Both PCs initiate outbound connections to the coordinator. The host keeps its connection open. The caller contacts the coordinator for discovery and each chat request. The coordinator relays messages over the registered connection and never gives either side a direct connection to the other. Both coordinator and host can read prompts. No gateway credential is sent to either client over the tailnet. Each device approval covers the entire computer.
+
+One host can register at a time. Requests are serialized. If the host changes or the coordinator restarts, reconnect before sending further messages. No automatic replay. Revocation cannot retract data already delivered or guarantee cancellation of running inference. Network sign-in and key expiry still apply. Device decisions are stored under %LOCALAPPDATA%/QwenPoolDevices. Real backend settings stay under %LOCALAPPDATA%/QwenPoolQuick/worker.
+
+Check.cmd runs a local synthetic diagnostic. This is a desktop chat preview. Physical three-PC networking and real inference still require field verification. The underlying pilot displays 0.1.6-rc2. The legacy numbered modes below are separate tools and are not needed for this flow.
+
+---
 # QwenPool 0.1.6-rc2 • Friends pilot
 
 Start with the disposable local test. Move to a second approved PC with the synthetic model only after both machines pass locally. This unsigned Python source build assumes trusted operators, private machines and synthetic data. No public listener, external telemetry, model download or automatic machine configuration is included.

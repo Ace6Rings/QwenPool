@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=QwenPool Applet
+Comment=Tailnet LLM Swarm — Host, Caller, Coordinator & API Proxy
+Exec=QwenPool-Applet-linux-x86_64
+Terminal=false
+Categories=Network;Development;Utility;

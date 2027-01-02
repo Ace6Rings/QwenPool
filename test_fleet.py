@@ -250,13 +250,18 @@ class FleetSuite(unittest.TestCase):
         self.assertEqual(f.count(),1);self.assertEqual(f.got("fail-once")[0],"broken")
         self.assertEqual(f.workers["broken"].status()["state"],"paused")
         f.c.ping(f.nodes["broken"]);f.job("auto","fallback-next",max_tokens=16);self.assertEqual(f.got("fallback-next")[0],"fallback")
-        f.workers["broken"].resume({"session":True,"minutes":1,"approve_all":True});f.c.ping(f.nodes["broken"])
-        # Explicitly retry the restored worker; the completed fallback can
-        # legitimately win auto routing on its observed latency.
-        result,_=f.job("broken","retry-explicit",max_tokens=16)
-        self.assertEqual(f.got("retry-explicit")[0],"broken")
+        f.workers["broken"].resume({"session":True,"minutes":1,"approve_all":True})
+        recovered_node=f.nodes["broken"]
+        def accepting():
+            f.c.ping(recovered_node)
+            with f.c.lock:
+                return f.c.status(recovered_node)=="online" and recovered_node.health.get("accepting") is True
+        wait(accepting)
+        # Verify recovery of this exact alias; automatic routing may legitimately
+        # choose the fallback based on current health and measured latency.
+        result,_=f.job("broken","retry-explicit",max_tokens=16);self.assertEqual(f.got("retry-explicit")[0],"broken")
         self.assertEqual(result["choices"][0]["message"]["content"],"recovered")
-        self.assertEqual(len(calls),2)
+        self.assertEqual(len(calls),2);self.assertEqual(f.count(),3)
         n.local_rpc=original;f.c.ping(n)
         wait(lambda: f.c.status(n)=="online")
         # Route explicitly to the newly restored host. Other peers have live

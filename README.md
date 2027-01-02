@@ -1,5 +1,85 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only; Author/Maintainer: Ace6Rings (AI-assisted development) -->
-# QwenPool
+# QwenPool | Final prototype prerelease
+
+## Quick start: host or use the swarm (no coordinator required)
+
+1. Download the matching **QwenPool Applet** from a corresponding, reviewed [prototype release](https://github.com/Ace6Rings/QwenPool/releases), verify its SHA256, then run it as your normal user. Install and sign into Tailscale, in your group's authorized tailnet, before connecting. The applet uses Tailscale peer discovery. Use an isolated, trusted tailnet without outside shared devices; shared-peer membership and cross-PC authorization are not yet fully qualified. Do not expose any listener publicly.
+2. **Host a model** on the PC doing inference: choose **Host Model**, review the available engine and settings, then **Start hosting**. A managed engine starts automatically from its saved settings; an existing server must already be running. The status must say ready/online. You can choose Synthetic demo for a connectivity-only check without a model.
+3. **Use the swarm** on a calling PC: choose **Caller API**, click **Generate API key** to start the proxy and obtain a new key, then copy the displayed Base URL, key and model ID into your OpenAI-compatible client. The default Base URL is `http://127.0.0.1:18767/v1` and the model is `qwenpool/auto`. If there are zero swarm hosts, ask a host to start hosting. Keep the key secret; revoke it from the app when no longer needed. Keep Caller API running during requests.
+
+Switch between Host Model, Caller API and Coordinator without stopping any active role. The Coordinator, when used, is optional owner administration. This is an unsigned prototype for trusted peers, not a public service; physical cross-PC real inference remains unqualified.
+
+## Legacy coordinator and terminal flow (optional)
+
+The following ZIP/terminal tools are only for older coordinator-based setups. The standalone applet above is the recommended starting point; do not mix its direct swarm with this legacy flow.
+
+1. Extract the entire legacy Windows ZIP. Keep the inner ZIP intact. Use a normal Windows account with Python 3.10+ and Tk. Join the intended Tailscale network.
+2. Run User.cmd. Select the coordinator, verify its address with the admin, then Approve & remember and Connect.
+3. If you see a permissions error, run Check-Caller.cmd. Caller approvals use a separate private LocalAppData/QwenPoolCaller-v1 folder. You may need to approve the coordinator again.
+4. Reconnect after a restart or host change. Never select a friend's caller PC as coordinator.
+
+## Legacy multiple hosts and API keys
+
+Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (`1. Select coordinator` → `2. Connect` → `3. Chat & API keys`).
+
+* **Multiple hosts & one-click hosting:** Hosts inside your tailnet just click **Start hosting** — no device approvals and no per-prompt approvals (incoming prompts are auto-approved by default, with an optional checkbox to switch to manual review). Pick a host from the **Host** dropdown to view its separate conversation history, or tick **All hosts** to send one prompt to every connected host in parallel with per-host elapsed times. Click **Refresh hosts** at any time to discover newly registered hosts or update Ready/Busy status **without disconnecting or revoking your API keys**. Up to 64 remote hosts can register. Friendly host names appear alongside model IDs (`coordinator/local-model`, `host-0123456789ab/demo`) without exposing host IP addresses.
+* **Unlimited API keys & optional Swarm Proxy:** Click **API keys & Proxy** to start/stop the OpenAI-compatible proxy (`127.0.0.1:18767/v1` by default, or bind to your Tailscale IPv4 to share across your tailnet, with a configurable port) and generate **unlimited** API keys. Keys default to **full swarm access** (all hosts + **`qwenpool/auto`** round-robin load-balancing, including newly joined hosts). Optional per-host scoping is also available. Use the built-in **Copy cURL**, **Copy OpenCode JSON**, and **Copy Python** snippet buttons.
+* **Linux terminal commands:** `/hosts`, `/use N`, `/all PROMPT`, `/refresh`, `/proxy [PORT|stop]`, `/api`, `/key [NAME]`, `/keys`, `/revoke ID`, `/revoke-all`, `/new`, `/exit`. Avoid recording the terminal when printing a new key.
+* **Supported API:** `GET /v1/models`, `GET /v1/models/<id>`, and `POST /v1/chat/completions` with Bearer authentication. Text only (accepts plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (with optional `stream_options.include_usage`) followed by `data: [DONE]`. System and developer messages become labeled user text. `response_format: null` and `{"type": "text"}` are accepted. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.
+
+Legacy admin setup
+Allow TCP 18766 to the coordinator only over Tailscale. **Devices already on the same tailnet can connect automatically without manual approval** (the coordinator console itself stays local and secured). Use **Deny** or **Revoke** anytime to block a specific device, or untick **Allow same-tailnet devices without approval** on the coordinator to switch back to explicit-approval mode. Both the coordinator and serving host can read prompts. Only use trusted machines.
+
+## One-file setup launcher
+
+For the pinned older legacy release only, run **`bash QwenPool-Setup.sh`** (Linux, macOS, or Windows Git Bash) or double-click **`QwenPool-Setup.cmd`** (Windows) for a single guided menu covering User, Host, Coordinator, Host-on-Ace, environment/firewall checks, and full local self-verification (`bash QwenPool-Setup.sh verify`).
+
+## Standalone Applet (Windows & Linux)
+
+For the most stable hosting and calling experience, run the **T3 Code-styled QwenPool Applet** (`QwenPool-Applet-windows-x86_64.exe` / `Applet.cmd` on Windows, or `QwenPool-Applet-linux-x86_64` / `./Applet.sh` on Linux):
+
+* **System tray, Tailscale sign-in & auto-reconnect** — Built-in **Sign in to Tailscale** button when offline (opens official browser SSO via `tailscale up` and auto-detects login every 5s), exponential-backoff reconnection, live uptime/retry counters, tray quick-actions (Start/Stop, Restart, API keys & Proxy, Auto-reconnect toggle, Quit), and optional close-to-tray.
+* **3 independent concurrent roles** — Switching between `Caller API`, `Host Model`, and `Coordinator` tabs **never stops** any running role. A single PC with permissions (like the tailnet owner) can run **all 3 roles simultaneously**.
+* **Caller API (no coordinator required)** — Discovers tailnet hosts directly on TCP `18768` (including self) without exposing specific desktop names or IPs. Gives callers a clean **analytics strip** (`SWARM HOSTS`, `CALLING NOW`, `REQUESTS`, `AVG LATENCY`, `EST. TOKENS`, `ERRORS`), **Swarm Proxy** controls (`127.0.0.1:18767/v1`, `qwenpool/auto`), and an **unlimited API key generator** with cURL / OpenCode JSON / Python snippets.
+* **Host Model** - Run `Start-QwenPool-Host.cmd` on Windows or `python applet.py --role host`. Open **Select models**, choose a mode, click **Use selected model**, then **Start hosting**. Direct hosting uses TCP 18768 and auto-approves requests by default. Use trusted peers. Stop hosting to change settings.
+  * Synthetic demo runs without a model.
+  * Launch llama.cpp uses a local llama-server executable and the selected GGUF. Choose the first shard for split models. The server needs --api-key-file and --slots support.
+  * Launch Swift appears with the installed Windows Qwen-Strata-Windows-Test w8 setup. It copies the profile into private session storage with 9 threads, 64K context and 512 MiB conversation cache. Allow at least 12 GiB free RAM. Stop other Strata instances before starting.
+  * Existing local server connects to 127.0.0.1 using its port and server API key. Use a dedicated server advertising one model and idle /slots. Match context to the server. The worker stores its key privately. Stopping hosting leaves this server running.
+  * Direct real-model hosting defaults to 4096 output tokens and 600 seconds. The worker accepts up to 32768 output tokens and 1800 seconds. Output is reduced to leave room for estimated prompt tokens. The scheduler can reject requests that exceed the time estimate. The applet remembers the engine, paths, limits and existing server key in private local settings. Start hosting launches the saved managed engine and loads the model automatically. Without saved settings, a detected Swift installation is selected. Otherwise choose your engine once. Existing server mode connects to an already running server. Missing configurations require explicit selection.
+* **Updates** - Click **Check updates** to look for a verified release, or enable **Check updates automatically** for this app session (every six hours). Prototype releases are excluded unless you select **Include prototype releases**. A complete release must have both platform applets, SHA256 asset digests, and a `SHA256SUMS.txt` whose first source marker is `# source-commit: <exact 40-character commit>` matching its GitHub tag and target commit. Older or incomplete releases are not advertised as verified. CI-build links are fallback evidence, not complete prereleases; both executable packaging and the exact commit's full source regression must pass before the app presents a tested CI build; sign into GitHub to download an artifact. Check the SHA256, quit QwenPool and replace the executable manually. No remote code or automatic installer runs. Both toggles reset when the app exits.
+* **For a first session** - Sign into Tailscale first. On the serving PC, choose **Host Model** and **Start hosting**; select an engine only if not already saved. A failed local setup stops rather than retrying endlessly; the Host status explains what to fix. On the calling PC, choose **Caller API**, click **Generate API key** (it starts the proxy if needed), then copy the URL, key and model ID into your coding client. Use `qwenpool/auto`; zero swarm hosts means there is currently nothing to call. Treat keys as passwords; the local proxy key expires when its session stops or you revoke it. Coordinator is optional.
+* **Coordinator (owner administration only)** — Strictly for the **Tailscale network owner** (verified live via `https://tailscale.com/cap/is-owner` on an untagged node in `tailscale status --json`). Optional for API calls; manages peer policy, `Deny` / `Revoke`, and live swarm overview.
+* **Build from source** — `python build_applet.py --out dist --name QwenPool-Applet` (uses PyInstaller; see `.github/workflows/build-applet.yml`).
+
+Choose ONE coordinator mode
+* Coordinator.cmd runs the relay. On a separate computer run Host.cmd, select the coordinator, approve it and Register model. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. The remote host reviews prompts.
+* Host-on-Ace.cmd runs the Windows coordinator and local model together. Local prompts from approved callers run automatically by default at each startup. Untick Auto-approve for manual review. Updated callers choose hosts directly. Legacy default buttons affect older clients only.
+
+Ace requires these existing files under your Windows home folder in Documents/Codex/LocalQwen
+  apps/llama/llama-server.exe and its runtime libraries
+  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+Use a compatible llama.cpp build with CUDA and the specified model. Keep local ports 8096 and 18765 free. No model files, credentials or prior approvals are included.
+
+One request per host at a time. This is a desktop chat prototype. Check.cmd runs the application checks. Linux instructions are included with the Linux download.
+
+See [Linux setup](linux/START-HERE.txt) for Linux desktop and terminal launchers.
+
+## Prepare a new prototype release (maintainers only)
+
+After the exact `quick-sessions` commit completes both **Build QwenPool Applet Executables** and every **Synthetic regression** matrix job, manually dispatch **Prepare QwenPool Prototype Draft** with that commit, both successful Actions run IDs and an unused tag such as `v0.1.6-rc3.prototype`. The workflow file must first be reviewed and merged into the repository's default branch (`main` at the time of writing) to enable manual dispatch in GitHub Actions; a `quick-sessions`-only commit is not enough. Choose `quick-sessions` as the workflow ref. Use a fresh successful build run (not a rerun, because artifact metadata does not bind a rerun attempt). It verifies same-repository/head/job identity and both ZIP artifact SHA256 digests, extracts exactly the expected applet binaries, archives only the checksum-verified public source allowlist, and writes a new source-marked release manifest. The preparation job has only read permissions; it stages the exact five files and anchors the transferred manifest SHA. A separate final job has release-write permission, rechecks both CI runs and all prepared file hashes, and creates an unpublished prerelease draft only. Review the four asset digests and corresponding source, independently qualify native GUI/peer behavior, then publish manually if appropriate. A failure may leave a partial **unpublished** draft for manual review; the workflow never deletes, edits, overwrites or publishes existing releases. Do not attach outdated binaries or source bundles to an old tag.
+
+## Legacy relay session behavior
+
+Both PCs initiate outbound connections to the coordinator. The host keeps its connection open. The caller contacts the coordinator for discovery and each chat request. The coordinator relays messages over the registered connection and never gives either side a direct connection to the other. Both coordinator and host can read prompts. No gateway credential is sent to either client over the tailnet. Each device approval covers the entire computer.
+
+Remote hosts register independently. If the host changes or the coordinator restarts, reconnect before sending further messages. No automatic replay. Revocation cannot retract data already delivered or guarantee cancellation of running inference. Network sign-in and key expiry still apply. Device decisions are stored under %LOCALAPPDATA%/QwenPoolDevices. Real backend settings stay under %LOCALAPPDATA%/QwenPoolQuick/worker.
+
+Check.cmd runs a local synthetic diagnostic. This is a desktop chat preview. Physical three-PC networking and real inference still require field verification. The underlying pilot displays 0.1.6-rc2. The legacy numbered modes below are separate tools and are not needed for this flow.
+
+---
+# Previous releases (historical)
 
 Share a local AI model with approved friends. Each host controls which requests run on their PC.
 
