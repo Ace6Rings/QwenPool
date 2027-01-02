@@ -35,6 +35,7 @@ import hub_ui
 import identity
 import quickhost
 import model_host
+import applet_updates
 import supervisor
 import tray
 
@@ -168,7 +169,14 @@ class QwenPoolApplet:
         self.auto_approve_var = tk.BooleanVar(value=True)
         self.auto_approve_event = threading.Event()
         self.auto_approve_event.set()
-        self.host_options = model_host.Options()
+        self.events = queue.Queue()
+        self.host_options = None
+        try:
+            self.host_options = model_host.load_host()
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, model_host.pool.PoolError):
+            self.events.put(('host_status', 'Saved engine unavailable. Select models to repair settings.'))
+        self.update_target = None
+        self.checking_updates = False
         self.allow_tailnet_var = tk.BooleanVar(value=True)
 
         self.own = None
@@ -179,7 +187,6 @@ class QwenPoolApplet:
         self._ts_logging_in = False
         self._ts_next_poll = 0.0
 
-        self.events = queue.Queue()
         self.scans = queue.Queue()
         self.tray_actions = queue.Queue()
         self.host_answers = queue.Queue()
@@ -241,6 +248,37 @@ class QwenPoolApplet:
         if start_minimized and self.tray.available:
             self.hide_to_tray()
         self._tick()
+        if getattr(sys, 'frozen', False):
+            win.after(2500, self.poll_updates)
+
+    def poll_updates(self):
+        if self.quitting:
+            return
+        self.check_updates(False)
+        self.win.after(6 * 3600000, self.poll_updates)
+
+    def show_updates(self):
+        if self.update_target:
+            title, url = self.update_target
+            if messagebox.askyesno(title, 'Open GitHub to download the applet for your platform? For a workflow build, download the artifact after it finishes and extract it. Quit QwenPool before replacing the executable. Saved engine settings stay on this PC.', parent=self.win):
+                webbrowser.open(url)
+            self.update_target = None
+            self.update_btn.configure(text='Check updates')
+        else:
+            self.check_updates(True)
+
+    def check_updates(self, manual):
+        if self.checking_updates:
+            return
+        self.checking_updates = True
+        self.update_btn.configure(text='Checking...')
+        def work():
+            try:
+                result = applet_updates.check()
+            except Exception:
+                result = ('Check builds on GitHub', applet_updates.BUILDS) if manual else None
+            self.events.put(('updates', (manual, result)))
+        threading.Thread(target=work, daemon=True).start()
 
     def _configure_ttk(self):
         style = ttk.Style(self.win)
@@ -412,6 +450,8 @@ class QwenPoolApplet:
         self.status_var = tk.StringVar(value='Ready. Switching tabs never stops active roles.')
         tk.Label(status_bar, textvariable=self.status_var, bg=BG_SIDEBAR, fg=TEXT_MUTED,
                  font=(self.mono_font, 8), anchor='w').pack(side='left', fill='x', expand=True)
+        self.update_btn = _flat_btn(status_bar, 'Check updates', self.show_updates, font=(self.ui_font,8), pady=2)
+        self.update_btn.pack(side='right', padx=6)
         tk.Label(status_bar, text='TAILNET AUTO-ALLOW', bg=BG_INPUT, fg=GREEN,
                  font=(self.mono_font, 7, 'bold'), padx=6, pady=2).pack(side='right')
 
@@ -554,7 +594,7 @@ class QwenPoolApplet:
         self.host_m_status = self._metric_card(metrics, 0, 'HOST STATUS', 'Idle')
         self.host_m_reqs = self._metric_card(metrics, 1, 'REQUESTS SERVED', '0')
         self.host_m_lat = self._metric_card(metrics, 2, 'AVG LATENCY', '—')
-        self.host_m_model = self._metric_card(metrics, 3, 'SELECTED MODEL', 'demo')
+        self.host_m_model = self._metric_card(metrics, 3, 'SELECTED MODEL', model_host.label(self.host_options)[:20])
 
         opts = _card(frame, pad=(12, 10))
         opts.grid(row=1, column=0, sticky='ew', pady=(0, 12))
@@ -649,8 +689,12 @@ class QwenPoolApplet:
         return f'http://{self.caller_proxy_bind.get()}:{self.caller_proxy_port.get()}/v1'
 
     def _copy(self, value, btn=None, orig='Copy'):
-        self.win.clipboard_clear()
-        self.win.clipboard_append(value)
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(value)
+        except tk.TclError:
+            messagebox.showerror('Clipboard busy', 'Close clipboard utilities and retry, or select the text and press Ctrl+C.', parent=self.win)
+            return
         if btn is not None:
             btn.configure(text='Copied')
             self.win.after(1100, lambda: btn.winfo_exists() and btn.configure(text=orig))
@@ -871,6 +915,9 @@ class QwenPoolApplet:
         if not self.own:
             self.status_var.set('Sign in to Tailscale first.')
             return
+        if role == 'host' and self.host_options is None:
+            self.open_model_selector(start_after=True)
+            return
         if role == 'coordinator':
             try:
                 identity.require_owner(self.own)
@@ -908,19 +955,38 @@ class QwenPoolApplet:
 
     # ---- Caller API Key Actions ----
     def generate_api_key(self):
-        if not self.bridge or self.bridge.closed:
-            if not self.own:
-                messagebox.showwarning('Tailscale offline', 'Sign in to Tailscale first.', parent=self.win)
-                return
-            self.start_active()
-            # Wait briefly for proxy startup
-            deadline = time.monotonic() + 3.0
-            while (not self.bridge or self.bridge.closed) and time.monotonic() < deadline:
-                time.sleep(0.05)
-        if not self.bridge or self.bridge.closed:
-            messagebox.showerror('Proxy unavailable', 'Could not start the swarm proxy. Check port availability.', parent=self.win)
+        if not self.own:
+            messagebox.showwarning('Tailscale offline', 'Sign in to Tailscale and refresh peers, then generate the key again.', parent=self.win)
             return
-        label, key = self.bridge.issue(name=self.caller_key_label.get().strip())
+        if not self.bridge or self.bridge.closed:
+            try:
+                port = int(self.caller_proxy_port.get())
+                if not 0 <= port <= 65535:
+                    raise ValueError()
+            except ValueError:
+                messagebox.showerror('Invalid proxy port', 'Use 18767 or enter 0 to choose a free port.', parent=self.win)
+                return
+            if not self.supervisors['user'].is_running():
+                self.start_active()
+        self.gen_key_btn.configure(state='disabled', text='Creating key...')
+        self._finish_key(time.monotonic() + 10)
+
+    def _finish_key(self, deadline):
+        proxy = self.bridge
+        snap = self.supervisors['user'].snapshot()
+        if not proxy or proxy.closed:
+            if snap['state'] == 'connecting' and time.monotonic() < deadline:
+                self.win.after(100, lambda: self._finish_key(deadline))
+                return
+            error = snap['last_error'] or 'Proxy stopped or startup timed out.'
+            self._key_failure(error)
+            return
+        try:
+            label, key = proxy.issue(name=self.caller_key_label.get().strip())
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._key_failure(str(exc))
+            return
+        self.gen_key_btn.configure(state='normal', text='Generate API key')
         self.caller_key_label.set('')
         self._refresh_keys_table()
         pop = tk.Toplevel(self.win)
@@ -932,6 +998,8 @@ class QwenPoolApplet:
                  font=(self.ui_font, 11, 'bold')).pack(anchor='w')
         tk.Label(pad, text=f'Key ID: {label}   •   Access: Unlimited full swarm ({caller_api.AUTO_MODEL})',
                  bg=BG_APP, fg=TEXT_MUTED, font=(self.mono_font, 8)).pack(anchor='w', pady=(3, 8))
+        tk.Label(pad, text=proxy.url + '   |   Valid until proxy stops or key is revoked', bg=BG_APP,
+                 fg=TEXT_MUTED).pack(anchor='w', pady=(0,6))
         kb = ttk.Entry(pad, style='Dark.TEntry', width=68, font=(self.mono_font, 9))
         kb.insert(0, key)
         kb.configure(state='readonly')
@@ -941,11 +1009,24 @@ class QwenPoolApplet:
         ck = _flat_btn(pr, 'Copy key', lambda: self._copy(key, ck, 'Copy key'),
                        primary=True, font=(self.ui_font, 9, 'bold'))
         ck.pack(side='left')
-        cc = _flat_btn(pr, 'Copy cURL', lambda: self._copy(_curl_snippet(self._current_url(), key), cc, 'Copy cURL'),
+        _flat_btn(pr, 'Copy URL', lambda: self._copy(proxy.url), font=(self.ui_font, 9)).pack(side='left', padx=6)
+        _flat_btn(pr, 'Copy OpenCode', lambda: self._copy(_opencode_snippet(proxy.url, key)), font=(self.ui_font, 9)).pack(side='left')
+        cc = _flat_btn(pr, 'Copy cURL', lambda: self._copy(_curl_snippet(proxy.url, key), cc, 'Copy cURL'),
                        font=(self.ui_font, 9))
         cc.pack(side='left', padx=6)
         _flat_btn(pr, 'Done', pop.destroy, font=(self.ui_font, 9)).pack(side='right')
         pop.grab_set()
+
+    def _key_failure(self, detail):
+        self.gen_key_btn.configure(state='normal', text='Generate API key')
+        reason = detail.lower()
+        if any(x in reason for x in ('10048','address already in use','only one usage','errno 98')):
+            fix = 'Port is busy. Stop Caller API, set Port to 0 for a free port, then generate again.'
+        elif any(x in reason for x in ('10049','address','bind','10013','permission')):
+            fix = 'Stop Caller API, select 127.0.0.1 and port 0, then generate again.'
+        else:
+            fix = 'Check Tailscale, restart Caller API and generate a new key.'
+        messagebox.showerror('API key creation failed', detail[:200] + '\n\n' + fix, parent=self.win)
 
     def revoke_selected_key(self):
         sel = self.keys_tree.selection()
@@ -977,7 +1058,7 @@ class QwenPoolApplet:
             self.auto_approve_event.clear()
             self.status_var.set('Host auto-approve OFF (manual review).')
 
-    def open_model_selector(self):
+    def open_model_selector(self, start_after=False):
         if self.supervisors['host'].is_running():
             messagebox.showinfo('Host running', 'Stop hosting before changing models.', parent=self.win)
             return
@@ -987,8 +1068,8 @@ class QwenPoolApplet:
         win.transient(self.win)
         wrap = tk.Frame(win, bg=BG_APP, padx=16, pady=14)
         wrap.pack(fill='both', expand=True)
-        opt = self.host_options
-        mode = tk.StringVar(win, opt.mode)
+        opt = self.host_options or model_host.Options()
+        mode = tk.StringVar(win, opt.mode if self.host_options else '')
         swift = model_host.swift_model()
         values = dict(model=opt.model if opt.mode == 'llama' else '',
                       executable=opt.executable or shutil.which('llama-server') or
@@ -1044,7 +1125,7 @@ class QwenPoolApplet:
                         widget.grid()
                     else:
                         widget.grid_remove()
-            note.configure(text={'demo':'Tests connections without running inference.',
+            note.configure(text={'':'Choose an engine. Your selection will be remembered on this PC.', 'demo':'Tests connections without running inference.',
                 'swift':swift, 'llama':'Starts a private server. Choose the first shard for split models.',
                 'existing':'Use a dedicated localhost server with one model and /slots. The worker saves its key in private settings.'}[choice])
         mode.trace_add('write',refresh)
@@ -1052,6 +1133,8 @@ class QwenPoolApplet:
         def apply_choice():
             choice = mode.get()
             try:
+                if not choice:
+                    raise ValueError('Select an engine first.')
                 selected = model_host.Options()
                 if choice != 'demo':
                     selected = model_host.Options(choice, swift if choice=='swift' else fields['model'].get().strip(),
@@ -1059,16 +1142,17 @@ class QwenPoolApplet:
                         fields['key'].get().strip() if choice=='existing' else '',
                         65536 if choice=='swift' else int(fields['context'].get()),
                         int(fields['tokens'].get()), int(fields['seconds'].get()))
-                selected.validate()
-            except ValueError as exc:
+                model_host.save_host(selected)
+            except (ValueError, OSError, RuntimeError, model_host.pool.PoolError) as exc:
                 messagebox.showerror('Invalid model settings',str(exc),parent=win)
                 return
             self.host_options = selected
-            name = {'demo':'demo', 'swift':'Swift / Strata', 'llama':os.path.basename(selected.model),
-                    'existing':f'localhost:{selected.port}'}[choice]
+            name = model_host.label(selected)
             self.host_m_model.set(name[:20])
             self._append_host('Model selected', name)
             win.destroy()
+            if start_after and self.active_role == 'host':
+                self.start_active()
         btns = tk.Frame(wrap, bg=BG_APP)
         btns.pack(fill='x')
         _flat_btn(btns, 'Use selected model', apply_choice, primary=True, font=(self.ui_font, 9, 'bold')).pack(side='left')
@@ -1198,7 +1282,17 @@ class QwenPoolApplet:
             self._on_scan_done(*self.scans.get_nowait())
         while not self.events.empty():
             kind, data = self.events.get_nowait()
-            if kind == 'sup':
+            if kind == 'updates':
+                manual, result = data
+                self.checking_updates = False
+                self.update_target = result
+                self.update_btn.configure(text=result[0] if result else 'Check updates')
+                if manual:
+                    if result:
+                        self.show_updates()
+                    else:
+                        messagebox.showinfo('QwenPool', 'No newer build found.', parent=self.win)
+            elif kind == 'sup':
                 r, st, detail = data
                 col = STATE_COLORS.get(st, TEXT_DIM)
                 self.role_dots[r].configure(fg=col)

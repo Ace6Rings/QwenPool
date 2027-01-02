@@ -36,7 +36,8 @@ def _status():
     if not cli:
         raise RuntimeError('Install Tailscale on both PCs, then sign in to the same tailnet.')
     try:
-        proc = subprocess.run([cli, 'status', '--json'], capture_output=True, timeout=8)
+        proc = subprocess.run([cli, 'status', '--json'], capture_output=True, timeout=8,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except FileNotFoundError:
         raise RuntimeError('Install Tailscale on both PCs, then sign in to the same tailnet.') from None
     except (OSError, subprocess.TimeoutExpired):

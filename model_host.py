@@ -2,7 +2,7 @@
 # Author/Maintainer: Ace6Rings (AI-assisted development)
 """Local backends owned by a single GUI hosting session."""
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import http.client
 import json
 import os
@@ -64,6 +64,39 @@ class Options:
                 raise ValueError('Swift requires the installed interactive profile GGUF and 65536 context.')
         elif self.mode != 'llama' or not Path(self.executable).is_file():
             raise ValueError('Select the llama-server executable.')
+
+
+def settings_path():
+    return pool.default_state('worker').parent.parent / 'QwenPoolQuick' / 'applet-host.json'
+
+
+def save_host(opt):
+    opt.validate()
+    pool.atomic_json(settings_path(), asdict(opt))
+
+
+def load_host():
+    path = settings_path()
+    if not path.exists():
+        model = swift_model()
+        if os.name == 'nt' and model and Path(model).is_file() and all(p.is_file() for p in (
+                PROFILE.with_name('pilot.prof'), BASE / 'poly18-server-venv/Scripts/python.exe',
+                BASE / 'poly18-server-source/terminal/serve/server.py')):
+            return Options('swift', model=model, context=65536)
+        return None
+    data = json.loads(pool.read_private(path))
+    if not isinstance(data, dict) or data.get('mode') not in ('demo', 'existing', 'swift', 'llama'):
+        raise ValueError('Unknown saved engine. Select a model again.')
+    opt = Options(**data)
+    opt.validate()
+    return opt
+
+
+def label(opt):
+    if opt is None:
+        return 'Choose engine'
+    return {'demo':'demo', 'swift':'Swift / Strata', 'llama':os.path.basename(opt.model),
+            'existing':f'localhost:{opt.port}'}[opt.mode]
 
 
 def free_gib():

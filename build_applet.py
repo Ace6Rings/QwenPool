@@ -3,6 +3,8 @@
 """Build standalone QwenPool Applet executables for Windows (.exe) and Linux (ELF)."""
 import argparse
 import hashlib
+import os
+import time
 from pathlib import Path
 import struct
 import subprocess
@@ -69,10 +71,15 @@ def main():
     png_path.write_bytes(png_data)
     ico_path.write_bytes(_make_ico(png_data))
 
+    sha = os.environ.get('GITHUB_SHA') or subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    (build_dir / 'applet_version.py').write_text(
+        f'COMMIT = {sha!r}\nBUILT = {int(time.time())}\n', encoding='utf8')
     cmd = [
         sys.executable, '-m', 'PyInstaller',
         '--noconfirm', '--clean', '--onefile',
         '--name', args.name,
+        '--paths', str(build_dir.resolve()), '--hidden-import', 'applet_version',
         '--distpath', str(out_dir),
         '--workpath', str(build_dir / 'work'),
         '--specpath', str(build_dir),
