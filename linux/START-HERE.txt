@@ -1,0 +1,36 @@
+# QwenPool for Linux
+
+Extract the whole tar.gz into a folder you own. Open a terminal in QwenPool-Linux and run:
+
+    ./start.sh
+
+If your file manager drops executable permissions, use bash start.sh. Run as your normal account. No pip environment or system-wide QwenPool install is required. Use ./Check.sh for an offline test or ./start.sh local for simulated local chat.
+
+## Joining an existing coordinator
+
+Use the same network and coordinator protocol on Linux and Windows. If the coordinator already runs on another computer, leave it running.
+
+* Run ./Host.sh to offer a model. Select the coordinator, verify its address with the admin, approve and register. Start with simulation. Real inference requires a dedicated keyed loopback llama.cpp server with /slots. Enter its key only on the host.
+* Run ./User.sh to chat. Choose the same coordinator after the host registers. Separate hosts review requests. The combined Windows Ace host can auto-approve local prompts from approved callers. Reconnect after host changes. Both coordinator and host can read messages.
+* Run ./Coordinator.sh only on the machine administering the pool. It listens on the local Tailscale IPv4 address, TCP 18766. Devices already on the same tailnet can connect automatically without manual approval (the coordinator console itself stays local and secured). Use deny/revoke anytime to block a device. Allow hosts and callers to connect only to the coordinator in the tailnet policy. No direct connection between them is needed.
+
+One-file setup: run `bash QwenPool-Setup.sh` for a guided menu covering User, Host, Coordinator, status, and full local verification (`bash QwenPool-Setup.sh verify`).
+
+Desktop Applet: run `./Applet.sh` (or download `QwenPool-Applet-linux-x86_64` from the release) for the dark system-tray applet with auto-reconnect, Host model selector & analytics, Caller analytics (including live calling-host count), unlimited API keys & Swarm Proxy, and Coordinator view. A `.desktop` entry is included as `qwenpool-applet.desktop`.
+
+## Terminal and desktop
+
+The launcher chooses a graphical window when a working display and Tk are available. Add --terminal to any role to use a terminal or SSH session. On the coordinator, type approve host 1 or approve caller 2 using the numbers shown after verifying the device IDs. Use revoke caller 2 to remove access. Enter refreshes the list. On a client select the coordinator by number or type revoke 1. Use /exit to leave chat or Ctrl+C to stop hosting.
+
+Python 3.10+, Bash, sha256sum and native Linux Tailscale are required for network roles. Tk is optional. The launcher asks before installing packages from configured repositories. If Tailscale is unavailable, install it from https://tailscale.com/download/linux then sign in to the intended tailnet. WSL does not automatically use the Windows Tailscale identity. Keep private state in a Linux home directory. Saved decisions use ~/.local/share/QwenPoolDevices and real backend settings use ~/.local/share/QwenPoolQuick.
+
+Multiple hosts may register. Use separate trusted devices for the three roles. This archive includes the same application files as the Windows coordinator release.
+
+## Multiple hosts and API keys
+
+Upgrade the coordinator first. Connect as a caller and follow the 3-step bar (GUI) or terminal commands below.
+
+* Multiple hosts & one-click hosting: Hosts inside your tailnet start hosting immediately with prompts auto-approved by default (use M for manual review). Pick a host from the Host dropdown, or tick All hosts (terminal: /all PROMPT) to query every connected host in parallel. Click Refresh hosts (terminal: /refresh) without disconnecting or revoking API keys. Up to 64 remote hosts can register.
+* Unlimited API keys & Swarm Proxy: Open API keys & Proxy to start/stop the OpenAI-compatible proxy (127.0.0.1:18767/v1 or Tailscale IPv4) and generate unlimited keys with full swarm access (all hosts + qwenpool/auto round-robin router, including newly joined hosts). Use Copy cURL, Copy OpenCode JSON, or Copy Python snippets.
+* Terminal commands: /hosts, /use N, /all PROMPT, /refresh, /proxy [PORT|stop], /api, /key [NAME], /keys, /revoke ID, /revoke-all, /new, /exit. Avoid recording the terminal when printing a new key.
+* Supported API: GET /v1/models, GET /v1/models/<id>, and POST /v1/chat/completions with Bearer authentication. Text only (plain strings or text-only content arrays). Streaming clients receive one buffered SSE reply (supports stream_options.include_usage) followed by data: [DONE]. System and developer messages become labeled user text. Host settings control sampling and output limits. Disable tools, images, structured output, and Responses API mode.

@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Author/Maintainer: Ace6Rings (AI-assisted development)
+name: Prepare QwenPool Prototype Draft
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact quick-sessions source commit (40 lowercase hex)
+        required: true
+        type: string
+      build_run:
+        description: Successful Build QwenPool Applet Executables run ID
+        required: true
+        type: string
+      test_run:
+        description: Successful Synthetic regression run ID for same commit
+        required: true
+        type: string
+      tag:
+        description: New prototype tag (vX.Y.Z-rc.N)
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: qwenpool-prototype-draft
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/quick-sessions'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      manifest_sha: ${{ steps.prepare.outputs.manifest_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: tooling
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Validate supplied identifiers
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          TEST_RUN: ${{ inputs.test_run }}
+        run: |
+          cd tooling
+          python -B -c 'import os,release_draft as r;r.inputs(os.environ["GITHUB_REPOSITORY"],os.environ["RELEASE_COMMIT"],os.environ["RELEASE_TAG"],os.environ["BUILD_RUN"],os.environ["TEST_RUN"])'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: release-source
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Verify CI and exact source; prepare assets
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          TEST_RUN: ${{ inputs.test_run }}
+        run: |
+          python -B tooling/release_draft.py --repo "$GITHUB_REPOSITORY" --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG" --build-run "$BUILD_RUN" --test-run "$TEST_RUN" --source release-source --out "$RUNNER_TEMP/qwenpool-draft-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --prepare-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qwenpool-prepared-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/qwenpool-draft-${{ github.run_id }}-${{ github.run_attempt }}/QwenPool-Applet-windows-x86_64.exe
+            ${{ runner.temp }}/qwenpool-draft-${{ github.run_id }}-${{ github.run_attempt }}/QwenPool-Applet-linux-x86_64
+            ${{ runner.temp }}/qwenpool-draft-${{ github.run_id }}-${{ github.run_attempt }}/QwenPool-Source.zip
+            ${{ runner.temp }}/qwenpool-draft-${{ github.run_id }}-${{ github.run_attempt }}/SHA256SUMS.txt
+            ${{ runner.temp }}/qwenpool-draft-${{ github.run_id }}-${{ github.run_attempt }}/RELEASE-NOTES.md
+  create-draft:
+    needs: prepare
+    if: github.ref == 'refs/heads/quick-sessions'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: tooling
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: qwenpool-prepared-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qwenpool-prepared
+      - name: Reverify CI and prepared hashes, then create unpublished draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          TEST_RUN: ${{ inputs.test_run }}
+          MANIFEST_SHA: ${{ needs.prepare.outputs.manifest_sha }}
+        run: |
+          python -B tooling/release_draft.py --repo "$GITHUB_REPOSITORY" --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG" --build-run "$BUILD_RUN" --test-run "$TEST_RUN" --out "$RUNNER_TEMP/qwenpool-prepared" --manifest-sha "$MANIFEST_SHA" --create-draft

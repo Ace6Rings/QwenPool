@@ -20,6 +20,9 @@ MAX_REQUEST_STRUCTURAL_MARKS=65536
 MAX_INFLIGHT_REQUEST_BYTES=32*1024*1024
 REQUEST_CONTROL_RESERVE=1024*1024
 MAX_SMALL_CONTROL_BODY=64*1024
+# Only a tiny already-rejected authorized body may be discarded during close.
+REJECT_CLOSE_MAX_BYTES=4*1024
+REJECT_CLOSE_SECONDS=.1
 _REQUEST_STRUCTURE=re.compile(br'["{}\[\],:]')
 _REQUEST_STRING_SPECIAL=re.compile(br'["\\]')
 MAX_RESULT=12*1024*1024
@@ -2346,7 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         # One HTTP message per connection; absolute header deadline even when
         # a client trickles bytes below the per-recv socket timeout.
-        self.close_connection=True;self.reserved_body_size=0
+        self.close_connection=True;self.reserved_body_size=0;self.rejected_short_body=0
         self.arm_request_timer(self.server.header_deadline)
         try:self.handle_one_request()
         except (BrokenPipeError,ConnectionResetError,TimeoutError,OSError):pass
@@ -2385,13 +2388,36 @@ class Handler(BaseHTTPRequestHandler):
         # Worker RPC operation is inside the JSON, so only small RPC bodies
         # are eligible; this accommodates status/poll/cancel.
         control=self.server.mode!="gateway" or path=="/api/cancel"
-        self.server.reserve_request_body(n,small_control=control)
+        try:self.server.reserve_request_body(n,small_control=control)
+        except PoolError as e:
+            # do_POST has already authenticated this gateway request. The body
+            # remains rejected; only a short transport-close hint is retained.
+            if e.status==429 and self.server.mode=="gateway" and path=="/v1/chat/completions" and n<=REJECT_CLOSE_MAX_BYTES:
+                self.rejected_short_body=n
+            raise
         self.reserved_body_size=n
         self.connection.settimeout(self.server.body_deadline);self.arm_request_timer(self.server.body_deadline)
         try:raw=self.rfile.read(n)
         finally:self.stop_request_timer();self.connection.settimeout(60)
         if len(raw)!=n:raise PoolError("Incomplete request")
         return from_request_json(raw,envelope=self.server.mode=="worker" and path=="/rpc")
+    def finish_rejected_short_body(self):
+        # Windows can reset a closed TCP connection if bytes of a short
+        # rejected request are unread. Send the rejection first. No admitted
+        # body allocation, decoding, reservation or backend access occurs.
+        remaining=self.rejected_short_body;self.rejected_short_body=0
+        if not 1<=remaining<=REJECT_CLOSE_MAX_BYTES:return
+        deadline=time.monotonic()+REJECT_CLOSE_SECONDS
+        try:
+            self.wfile.flush();self.connection.shutdown(socket.SHUT_WR)
+            while remaining:
+                left=deadline-time.monotonic()
+                if left<=0:break
+                self.connection.settimeout(left)
+                data=self.rfile.read1(min(remaining,1024))
+                if not data:break
+                remaining-=len(data)
+        except OSError:pass
     def bounded_write(self,writer,seconds=5.0):
         # Wall-clock watchdog on an owned duplicate, not just a socket
         # inactivity timeout. No broad/global state lock is added here.
@@ -2554,7 +2580,10 @@ class Handler(BaseHTTPRequestHandler):
                 # run_job owns the sole authorized gated terminal error write.
                 # Never synthesize an extra DONE after cancellation/revocation.
                 self.close_connection=True
-            else:self.error_response(e,mode)
+            else:
+                self.error_response(e,mode)
+                if isinstance(e,PoolError) and e.status==429 and self.rejected_short_body:
+                    self.finish_rejected_short_body()
 
 def relay(args):
     root=Path(args.state).expanduser().resolve()

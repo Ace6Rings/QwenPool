@@ -16,6 +16,17 @@ class UiPackagingTests(unittest.TestCase):
                 self.assertEqual(len(ids),len(set(ids)))
                 self.assertTrue(set(re.findall(r"\$\('([^']+)'\)",script(name)))<=set(ids))
                 self.assertNotRegex(script(name),r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b")
+    def test_editor_layout_contract(self):
+        page=(ROOT/"caller.html").read_text(encoding="utf-8")
+        self.assertLess(page.index('id="sidebar"'),page.index('<main class="chat">'))
+        self.assertLess(page.index('id="send"'),page.index('id="model"'))
+        self.assertLess(page.index('id="model"'),page.index('id="submit"'))
+        self.assertIn('class="composer-box"',page)
+        self.assertIn('aria-controls="sidebar" aria-expanded="false"',page)
+        self.assertIn('.status-side.open{display:block}',page)
+        self.assertIn('@media(prefers-color-scheme:dark)',page)
+        self.assertIn('side.inert=mobile.matches&&!open',script("caller.html"))
+        self.assertIn("document.querySelector('.chat').inert=mobile.matches&&open",script("caller.html"))
     @unittest.skipUnless(shutil.which("node"),"Node not installed")
     def test_javascript_syntax(self):
         for name in ("admin.html","caller.html","worker.html"):
