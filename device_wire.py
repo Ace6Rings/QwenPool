@@ -94,7 +94,7 @@ def _allowed(request):
                     for row in rows))
 
 
-def _local(request, token, trace=None):
+def _local(request, token, trace=None, *, limits=None):
     if request['action'] == 'models':
         code, raw = pilot.call(GATEWAY, '/v1/models', token)
         if code == 200:
@@ -102,7 +102,13 @@ def _local(request, token, trace=None):
             return {'models': [model for model in _MODELS if model in ids]}
     else:
         payload = dict(model=request['model'], messages=request['messages'], stream=False)
-        code, raw = pilot.call(GATEWAY, '/v1/chat/completions', token, payload, timeout=300)
+        if limits is not None:
+            tokens, context = limits
+            remaining = context - pool.approx_input_tokens(payload)
+            if remaining < 1:
+                return {'error': 'Prompt exceeds host context.'}
+            payload['max_tokens'] = min(tokens, remaining)
+        code, raw = pilot.call(GATEWAY, '/v1/chat/completions', token, payload, timeout=1960 if limits else 300)
         if trace: trace(code)
         if code == 200:
             reply = pool.from_json(raw)['choices'][0]['message']['content']
@@ -157,7 +163,7 @@ def complete(own, peer, valid, model, messages, session, cancelled=None):
     return response['reply']
 
 
-def _job(sock, request, token, stop):
+def _job(sock, request, token, stop, *, limits=None):
     # Never retry an inference. Detect coordinator loss while waiting on review.
     finished = threading.Event()
     result = {'error': _FAILED}
@@ -166,7 +172,7 @@ def _job(sock, request, token, stop):
         nonlocal result
         try:
             if not stop.is_set():
-                result = _local(request, token)
+                result = _local(request, token, limits=limits) if limits else _local(request, token)
         except Exception:
             pass
         finally:

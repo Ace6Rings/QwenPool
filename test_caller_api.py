@@ -231,6 +231,7 @@ class HarnessTest(unittest.TestCase):
                 self.assertEqual(set(replies.values()), {('reply-a', None), ('reply-b', None)})
                 # Refresh keeps bridge alive and drops offline host.
                 roles.pop(('127.0.0.2', 'host'))
+                bridge.port = 0  # Keep tests independent of a running desktop proxy.
                 _, key = bridge.issue(name='KeepAlive')
                 answers.put(('refresh', None))
                 while True:

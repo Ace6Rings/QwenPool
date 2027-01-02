@@ -23,13 +23,14 @@ class ReviewWorker(pool.Worker):
         return super().resume(d, check_revision)
 
 
-def dedicated_model():
-    print("Use a dedicated local llama.cpp server with an API key and /slots.")
-    port = int(input("Local llama.cpp port [8096]: ").strip() or "8096")
+def dedicated_model(port=None, key=None, context=None, tokens=512, seconds=180):
+    if port is None:
+        print("Use a dedicated local llama.cpp server with an API key and /slots.")
+        port = int(input("Local llama.cpp port [8096]: ").strip() or "8096")
+        pilot.require(sys.stdin.isatty(), "Enter the server key in an interactive console.")
+        key = getpass.getpass("Local server key (hidden, stored in private worker settings): ").strip()
     endpoint = f"http://127.0.0.1:{port}/v1"
     pool.local_url(endpoint)
-    pilot.require(sys.stdin.isatty(), "Enter the server key in an interactive console.")
-    key = getpass.getpass("Local server key (hidden, stored in private worker settings): ").strip()
     pilot.require(key and key.isascii() and key.isprintable() and len(key) <= 4096,
                   "Enter a valid local server key.")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -46,20 +47,21 @@ def dedicated_model():
     pilot.require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict),
                   "Use a dedicated server advertising exactly one model.")
     model = pool.require_text(rows[0].get("id"), "model ID", 256)
-    print("Found", ascii(model), "as qwenpool/local-model")
-    context = int(input("Usable context tokens per slot [4096]: ").strip() or "4096")
+    if context is None:
+        print("Found", ascii(model), "as qwenpool/local-model")
+        context = int(input("Usable context tokens per slot [4096]: ").strip() or "4096")
     settings = dict(endpoint=endpoint, model=model, local_api_key=key, alias="local-model",
-                    context=context, max_tokens=512, max_seconds=180, efforts=[])
+                    context=context, max_tokens=tokens, max_seconds=seconds, efforts=[])
     pool.backend_idle("llama-slots", settings, time.monotonic() + 4)
     return settings
 
 
 @contextlib.contextmanager
-def start_host(real=False, shared=False, *, ui_consent=False):
+def start_host(real=False, shared=False, *, ui_consent=False, model_settings=None):
     with contextlib.ExitStack() as stack:
         if real:
             root = pool.default_state("worker").parent.parent / "QwenPoolQuick"
-            settings = dedicated_model()
+            settings = model_settings if model_settings is not None else dedicated_model()
         else:
             temporary = stack.enter_context(tempfile.TemporaryDirectory(
                 prefix="qwenpool-", dir=pilot.BASE.parent if os.name == "nt" else None))

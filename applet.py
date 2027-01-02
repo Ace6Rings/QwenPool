@@ -34,6 +34,7 @@ import hub
 import hub_ui
 import identity
 import quickhost
+import model_host
 import supervisor
 import tray
 
@@ -167,9 +168,7 @@ class QwenPoolApplet:
         self.auto_approve_var = tk.BooleanVar(value=True)
         self.auto_approve_event = threading.Event()
         self.auto_approve_event.set()
-        self.real_llama = tk.BooleanVar(value=False)
-        self.selected_model_label = 'demo'
-        self.selected_model_path = ''
+        self.host_options = model_host.Options()
         self.allow_tailnet_var = tk.BooleanVar(value=True)
 
         self.own = None
@@ -209,17 +208,17 @@ class QwenPoolApplet:
         self.supervisors = {
             'host': supervisor.SessionSupervisor(
                 self._run_host_session,
-                on_event=lambda k, d: self.events.put(('sup', ('host', k, d))),
+                on_event=lambda k, d: self.events.put(('sup', ('host', *d))),
                 auto_reconnect=True,
             ),
             'user': supervisor.SessionSupervisor(
                 self._run_caller_session,
-                on_event=lambda k, d: self.events.put(('sup', ('user', k, d))),
+                on_event=lambda k, d: self.events.put(('sup', ('user', *d))),
                 auto_reconnect=True,
             ),
             'coordinator': supervisor.SessionSupervisor(
                 self._run_coord_session,
-                on_event=lambda k, d: self.events.put(('sup', ('coordinator', k, d))),
+                on_event=lambda k, d: self.events.put(('sup', ('coordinator', *d))),
                 auto_reconnect=True,
             ),
         }
@@ -564,9 +563,6 @@ class QwenPoolApplet:
                         command=self._toggle_auto_approve).pack(side='left')
         _flat_btn(opts, 'Select models', self.open_model_selector,
                   font=(self.ui_font, 9, 'bold'), padx=12, pady=4).pack(side='right')
-        ttk.Checkbutton(opts, text='Real llama.cpp', variable=self.real_llama,
-                        style='Dark.TCheckbutton').pack(side='right', padx=(0, 12))
-
         log_card = _card(frame, bg=BG_CARD, pad=(0, 0))
         log_card.grid(row=2, column=0, sticky='nsew')
         log_hdr = tk.Frame(log_card, bg=BG_SIDEBAR, padx=12, pady=6)
@@ -825,20 +821,34 @@ class QwenPoolApplet:
             self.scan_peers()
 
     def _run_host_session(self, session_stop, mark_online):
-        real = self.real_llama.get()
-        if real:
-            self.events.put(('host_status', 'Enter dedicated model settings in the console.'))
-        with quickhost.start_host(real=real, shared=True, ui_consent=True) as session:
+        opt = self.host_options
+        def status(message):
+            self.events.put(('host_status', message))
+        try:
+            with model_host.backend(opt, session_stop, status) as (settings, proc):
+                if not session_stop.is_set():
+                    self._serve_model(session_stop, mark_online, settings, proc, opt)
+        except Exception as exc:
+            if not session_stop.is_set():
+                status(str(exc) or type(exc).__name__)
+            raise
+
+    def _serve_model(self, session_stop, mark_online, settings, proc, opt):
+        with quickhost.start_host(real=settings is not None, shared=True, ui_consent=True,
+                                  model_settings=settings) as session:
             worker, _, port, token, _, _ = session
             if port != device_link.PORT or session_stop.is_set():
                 return
             def valid():
+                if proc is not None and proc.poll() is not None:
+                    raise RuntimeError('Local inference process stopped.')
                 return not session_stop.is_set()
-            with direct_swarm.serve_direct_host(self.own, token, valid, session_stop) as (dport, model):
+            limits = None if settings is None else (opt.tokens, opt.context)
+            with direct_swarm.serve_direct_host(self.own, token, valid, session_stop, limits=limits) as (dport, model):
                 mark_online()
                 self.events.put(('host_status', f'Serving {model} directly on {self.own["ip"]}:{dport} (no coordinator needed)'))
                 device_link.host_loop(worker, valid, lambda k, v: self.events.put(('host_' + k, v)),
-                                      session_stop, self.host_answers, auto_approve=self.auto_approve_event)
+                                      session_stop, self.host_answers, auto_approve=self.auto_approve_event, check_backend=valid)
 
     def _run_coord_session(self, session_stop, mark_online):
         identity.require_owner(self.own)
@@ -968,53 +978,96 @@ class QwenPoolApplet:
             self.status_var.set('Host auto-approve OFF (manual review).')
 
     def open_model_selector(self):
+        if self.supervisors['host'].is_running():
+            messagebox.showinfo('Host running', 'Stop hosting before changing models.', parent=self.win)
+            return
         win = tk.Toplevel(self.win)
-        win.title('QwenPool — Select Model to Host')
+        win.title('QwenPool - Model settings')
         win.configure(bg=BG_APP)
-        win.geometry(f'{int(520 * self.scale)}x{int(340 * self.scale)}')
+        win.transient(self.win)
         wrap = tk.Frame(win, bg=BG_APP, padx=16, pady=14)
         wrap.pack(fill='both', expand=True)
-        tk.Label(wrap, text='Select model to host', bg=BG_APP, fg=TEXT,
-                 font=(self.ui_font, 13, 'bold')).pack(anchor='w')
-        choice = tk.StringVar(value='real' if self.real_llama.get() else 'demo')
+        opt = self.host_options
+        mode = tk.StringVar(win, opt.mode)
+        swift = model_host.swift_model()
+        values = dict(model=opt.model if opt.mode == 'llama' else '',
+                      executable=opt.executable or shutil.which('llama-server') or
+                      (str(model_host.LLAMA) if model_host.LLAMA.is_file() else ''),
+                      port=opt.port, key=opt.key, context=opt.context, tokens=opt.tokens, seconds=opt.seconds)
+        fields = {k: tk.StringVar(win, str(v)) for k,v in values.items()}
         card = _card(wrap, pad=(12, 10))
-        card.pack(fill='x', pady=(10, 10))
-        ttk.Radiobutton(card, text='Synthetic demo (qwenpool/demo) — instant, no GPU needed',
-                        variable=choice, value='demo', style='Dark.TRadiobutton').pack(anchor='w', pady=(0, 6))
-        ttk.Radiobutton(card, text='Dedicated local llama.cpp server (qwenpool/local-model)',
-                        variable=choice, value='real', style='Dark.TRadiobutton').pack(anchor='w')
-        default_dir = os.path.join(os.path.expanduser('~'), 'Documents', 'Codex', 'LocalQwen', 'models')
-        detected = []
-        if os.path.isdir(default_dir):
-            for dp, _ds, fs in os.walk(default_dir):
-                for fn in sorted(fs):
-                    if fn.lower().endswith('.gguf') and '00002-of-' not in fn.lower():
-                        detected.append(os.path.join(dp, fn))
-        gguf_var = tk.StringVar(value=self.selected_model_path or (detected[0] if detected else ''))
-        if detected:
-            tk.Label(card, text=f'Detected {len(detected)} local GGUF model(s)', bg=BG_CARD, fg=GREEN,
-                     font=(self.mono_font, 8)).pack(anchor='w', pady=(8, 2))
-            ttk.Combobox(card, textvariable=gguf_var, values=detected, state='readonly',
-                         style='Dark.TCombobox', font=(self.mono_font, 8)).pack(fill='x')
-        else:
-            ttk.Entry(card, textvariable=gguf_var, style='Dark.TEntry', font=(self.mono_font, 8)).pack(fill='x', pady=(8, 0))
-        def browse():
-            path = filedialog.askopenfilename(parent=win, title='Select GGUF model',
-                                              filetypes=[('GGUF models', '*.gguf'), ('All files', '*.*')])
+        card.pack(fill='x', pady=(0,12))
+        for name, title in [('demo','Synthetic demo'), ('swift','Launch Swift / Strata - interactive 64K'),
+                            ('llama','Launch llama.cpp with a GGUF'), ('existing','Existing local server - Strata or llama.cpp')]:
+            if name != 'swift' or swift:
+                ttk.Radiobutton(card, text=title, variable=mode, value=name,
+                                style='Dark.TRadiobutton').pack(anchor='w', pady=2)
+        form = tk.Frame(wrap, bg=BG_APP)
+        form.pack(fill='x', pady=(0,10))
+        form.columnconfigure(1, weight=1)
+        rows = {}
+        def browse(k):
+            path = filedialog.askopenfilename(parent=win, filetypes=[('GGUF','*.gguf')] if k=='model' else [('Server','*')])
             if path:
-                gguf_var.set(path)
-                choice.set('real')
-        brow = tk.Frame(card, bg=BG_CARD)
-        brow.pack(fill='x', pady=(8, 0))
-        _flat_btn(brow, 'Browse .gguf...', browse, font=(self.ui_font, 8), padx=10, pady=3).pack(side='left')
+                fields[k].set(path)
+        for i,(k,label) in enumerate([('model','Model GGUF'),('executable','llama-server'),('port','Local port'),
+                                      ('key','Server API key'),('context','Context tokens'),
+                                      ('tokens','Max output tokens'),('seconds','Timeout (seconds)')]):
+            text = tk.Label(form, text=label, bg=BG_APP, fg=TEXT)
+            text.grid(row=i,column=0,sticky='w',pady=4,padx=(0,12))
+            if k == 'model':
+                directory = os.path.expanduser('~/Documents/Codex/LocalQwen/models')
+                models = sorted(os.path.join(root, f) for root, _, files in os.walk(directory)
+                                for f in files if f.lower().endswith('.gguf')
+                                and ('-of-' not in f or '00001-of-' in f))
+                entry = ttk.Combobox(form, textvariable=fields[k], values=models, width=42, style='Dark.TCombobox')
+            else:
+                entry = ttk.Entry(form, textvariable=fields[k], show='*' if k=='key' else '', width=42, style='Dark.TEntry')
+            entry.grid(row=i,column=1,sticky='ew',pady=4)
+            rows[k] = [text,entry]
+            if i < 2:
+                button = _flat_btn(form, 'Browse', lambda k=k: browse(k), font=(self.ui_font,8))
+                button.grid(row=i,column=2,padx=(6,0))
+                rows[k].append(button)
+        note = tk.Label(wrap, bg=BG_APP, fg=TEXT, wraplength=480, justify='left')
+        note.pack(anchor='w',pady=(0,14))
+        def refresh(*_):
+            choice = mode.get()
+            visible = set() if choice=='demo' else {'port','tokens','seconds'}
+            if choice=='llama':
+                visible.update(['model','executable','context'])
+            if choice=='existing':
+                visible.update(['key','context'])
+            for k,widgets in rows.items():
+                for widget in widgets:
+                    if k in visible:
+                        widget.grid()
+                    else:
+                        widget.grid_remove()
+            note.configure(text={'demo':'Tests connections without running inference.',
+                'swift':swift, 'llama':'Starts a private server. Choose the first shard for split models.',
+                'existing':'Use a dedicated localhost server with one model and /slots. The worker saves its key in private settings.'}[choice])
+        mode.trace_add('write',refresh)
+        refresh()
         def apply_choice():
-            is_real = choice.get() == 'real'
-            self.real_llama.set(is_real)
-            self.selected_model_path = gguf_var.get().strip()
-            name = os.path.basename(self.selected_model_path) if (is_real and self.selected_model_path) else ('local-model' if is_real else 'demo')
-            self.selected_model_label = name[:20]
-            self.host_m_model.set(self.selected_model_label)
-            self._append_host('Model selected', self.selected_model_path or name)
+            choice = mode.get()
+            try:
+                selected = model_host.Options()
+                if choice != 'demo':
+                    selected = model_host.Options(choice, swift if choice=='swift' else fields['model'].get().strip(),
+                        fields['executable'].get().strip(), int(fields['port'].get()),
+                        fields['key'].get().strip() if choice=='existing' else '',
+                        65536 if choice=='swift' else int(fields['context'].get()),
+                        int(fields['tokens'].get()), int(fields['seconds'].get()))
+                selected.validate()
+            except ValueError as exc:
+                messagebox.showerror('Invalid model settings',str(exc),parent=win)
+                return
+            self.host_options = selected
+            name = {'demo':'demo', 'swift':'Swift / Strata', 'llama':os.path.basename(selected.model),
+                    'existing':f'localhost:{selected.port}'}[choice]
+            self.host_m_model.set(name[:20])
+            self._append_host('Model selected', name)
             win.destroy()
         btns = tk.Frame(wrap, bg=BG_APP)
         btns.pack(fill='x')

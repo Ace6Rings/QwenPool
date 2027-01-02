@@ -30,8 +30,10 @@ def pinned(role, own, peer, remembered, allow_tailnet=False):
     return remembered is True and store.trusted(own, peer, role)
 
 
-def host_loop(worker, valid, emit, stop, answers, auto_approve=None):
+def host_loop(worker, valid, emit, stop, answers, auto_approve=None, check_backend=None):
     while not stop.wait(.2):
+        if check_backend:
+            check_backend()
         pending = worker.state()['pending']
         if not pending:
             continue

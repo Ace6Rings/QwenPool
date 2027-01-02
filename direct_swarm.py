@@ -41,7 +41,7 @@ def _allowed_peer(ip, own, store):
 
 
 @contextlib.contextmanager
-def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
+def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT, limits=None):
     """Serve direct tailnet chat/discovery requests on own['ip']:18768."""
     address = own['ip']
     if ipaddress.IPv4Address(address) not in wire.TAIL:
@@ -69,7 +69,7 @@ def serve_direct_host(own, token, valid, stop, *, port=DIRECT_PORT):
             wire._send(sock, {'error': 'Host busy.'}, 1024)
             return
         try:
-            result = wire._job(sock, req, token, stop)
+            result = wire._job(sock, req, token, stop, limits=limits)
         finally:
             busy.release()
         if valid():
@@ -171,7 +171,7 @@ def complete_direct(own_ip, target_ip, model, messages, stop, *, port=DIRECT_POR
     try:
         with socket.create_connection((target_ip, port), **kwargs) as sock:
             wire._send(sock, req, pool.MAX_REQUEST)
-            resp = wire._receive(sock, pool.MAX_RESULT, 320, stop)
+            resp = wire._receive(sock, pool.MAX_RESULT, 1970, stop)
     except (OSError, ValueError, RecursionError):
         raise RuntimeError('Host unreachable or busy.') from None
     if set(resp) != {'reply'} or not isinstance(resp['reply'], str):
