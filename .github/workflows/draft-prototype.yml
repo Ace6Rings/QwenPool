@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       tag:
-        description: New prototype tag (vX.Y.Z-rcN.prototype)
+        description: New prototype tag (vX.Y.Z-rc.N)
         required: true
         type: string
 permissions:

@@ -35,8 +35,8 @@ def digest(data):
 def inputs(repo, commit, tag, build, tests):
     require(bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', repo)), 'Invalid repository')
     require(bool(re.fullmatch(HEX40, commit)), 'Use the exact lowercase commit SHA')
-    require(bool(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+\.prototype(?:\.[A-Za-z0-9-]+)*', tag)),
-            'Use a new vX.Y.Z-rcN.prototype tag')
+    require(bool(re.fullmatch(r'v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-rc\.(?:0|[1-9][0-9]{0,8})', tag)),
+            'Use a new vX.Y.Z-rc.N tag')
     require(all(re.fullmatch(r'[1-9][0-9]{0,19}', v) for v in (build, tests)), 'Invalid workflow run ID')
     require(build != tests, 'Build and source regression must be separate runs')
 

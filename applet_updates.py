@@ -36,6 +36,25 @@ def get_manifest(tag):
         return response.read(65537)
 
 
+def version_key(tag):
+    """Order conventional releases and known historical RC labels numerically."""
+    if not isinstance(tag, str):
+        return None
+    number = r'(0|[1-9][0-9]{0,8})'
+    version = 'v' + number + r'\.' + number + r'\.' + number
+    stable = re.fullmatch(version, tag)
+    if stable:
+        return (*map(int, stable.groups()), 1, 0)
+    rc = re.fullmatch(version + r'-rc\.' + number, tag)
+    if rc is None:
+        # Historical published prototypes remain manually discoverable only.
+        rc = re.fullmatch(version + '-rc' + number + r'\.prototype(?:\.final)?', tag)
+    if rc:
+        major, minor, patch, candidate = map(int, rc.groups())
+        return major, minor, patch, 0, candidate
+    return None
+
+
 def resolved_tag_commit(tag):
     """Resolve exact GitHub tag refs, never a similarly named branch."""
     ref = 'refs/tags/' + tag
@@ -73,7 +92,8 @@ def release_link(release, include_prereleases=False):
     if type(release.get('prerelease')) is not bool or (release['prerelease'] and not include_prereleases):
         return None
     tag, commit = release.get('tag_name'), release.get('target_commitish')
-    if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', tag):
+    version = version_key(tag)
+    if version is None or bool(version[3]) == release['prerelease']:
         return None
     if not isinstance(commit, str) or not commit or len(commit) > 256:
         return None
@@ -135,7 +155,10 @@ def check(include_prereleases=False):
         if exc.code != 404:
             raise
     else:
-        for release in releases if isinstance(releases, list) else []:
+        ordered = [(version_key(row.get('tag_name')), row) for row in releases
+                   if isinstance(row, dict)] if isinstance(releases, list) else []
+        for _version, release in sorted((item for item in ordered if item[0] is not None),
+                                        key=lambda item: item[0], reverse=True):
             try:
                 link = release_link(release, include_prereleases)
             except (OSError, ValueError, AttributeError, TypeError):

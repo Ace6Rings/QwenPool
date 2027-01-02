@@ -13,13 +13,16 @@ import release_draft as r
 
 COMMIT='a'*40
 REPO='Ace6Rings/QwenPool'
-TAG='v0.1.6-rc3.prototype'
+TAG='v0.1.6-rc.4'
 
 
 class ReleaseDraftTests(unittest.TestCase):
     def test_validated_dispatch_identifiers(self):
         r.inputs(REPO,COMMIT,TAG,'100','200')
         for values in ((REPO,'main',TAG,'100','200'),(REPO,COMMIT,'v1','100','200'),
+                       (REPO,COMMIT,'v0.1.6-rc3.prototype','100','200'),
+                       (REPO,COMMIT,'v0.1.6-rc.04','100','200'),
+                       (REPO,COMMIT,'v0.1.6','100','200'),
                        (REPO,COMMIT,TAG,'100','100'),(REPO,COMMIT,TAG,'1; echo no','200'),
                        ('../x',COMMIT,TAG,'100','200')):
             with self.assertRaises(ValueError):r.inputs(*values)

@@ -141,7 +141,7 @@ class UpdateVerificationTests(unittest.TestCase):
         import applet_updates as u
         self.u = u
         self.commit = 'a' * 40
-        self.tag = 'v0.1.6-rc3'
+        self.tag = 'v0.1.6-rc3.prototype'
         self.manifest = ('# source-commit: ' + self.commit + chr(10) +
                          ''.join('b'*64 + '  ' + name + chr(10) for name in u.APPLET_ASSETS)).encode('ascii')
         self.release = dict(draft=False, prerelease=True, tag_name=self.tag,
@@ -253,6 +253,41 @@ class UpdateVerificationTests(unittest.TestCase):
                  patch.object(self.u,'get',side_effect=[{},dict(sha=self.commit),dict(status='ahead'),
                      dict(workflow_runs=[build]),dict(workflow_runs=[regression])]):
                 self.assertEqual(self.u.check()[0],label)
+
+    def test_semver_precedence_and_legacy(self):
+        u=self.u
+        labels=['v0.1.6-rc.10','v0.1.7','v0.1.6-rc.9','v0.1.6',
+                'v0.1.6-rc3.prototype','v0.1.6-rc2.prototype.final','v0.1.7-rc.1']
+        self.assertEqual(sorted(labels,key=u.version_key),[
+            'v0.1.6-rc2.prototype.final','v0.1.6-rc3.prototype',
+            'v0.1.6-rc.9','v0.1.6-rc.10','v0.1.6','v0.1.7-rc.1','v0.1.7'])
+        for invalid in ('v0.01.6','v0.1.6-rc.01','v0.1.6-final','v0.1.6-rc9.prototype.unknown','v1','../v1.0.0',None):
+            self.assertIsNone(u.version_key(invalid))
+
+    def test_release_list_prefers_numeric_compatible_candidate(self):
+        from unittest.mock import patch
+        u=self.u
+        rows=[dict(tag_name=t) for t in ('v0.1.6-rc.9','v0.1.6-rc.10',
+                'not-a-version','v0.1.6')]
+        # Highest stable candidate is incompatible; try rc.10 before rc.9.
+        with patch.object(u,'get',return_value=rows), \
+             patch.object(u,'release_link',side_effect=[None,('verified','url')]) as offer:
+            self.assertEqual(u.check(True),('verified','url'))
+            self.assertEqual([c.args[0]['tag_name'] for c in offer.call_args_list],
+                             ['v0.1.6','v0.1.6-rc.10'])
+
+    def test_same_commit_or_inconsistent_channel_rejected(self):
+        from unittest.mock import patch
+        with patch.object(self.u,'COMMIT',self.commit),patch.object(self.u,'BUILT',0), \
+             patch.object(self.u,'get',return_value=self.tag_ref()), \
+             patch.object(self.u,'get_manifest') as fetch:
+            self.assertIsNone(self.u.release_link(self.release,True))
+            fetch.assert_not_called()
+        for release in (dict(self.release,prerelease=False),
+                        dict(self.release,tag_name='v0.1.6',prerelease=True)):
+            with patch.object(self.u,'get') as query:
+                self.assertIsNone(self.u.release_link(release,True))
+                query.assert_not_called()
 
     def test_stable_and_prototype_channel_requests(self):
         from unittest.mock import patch
