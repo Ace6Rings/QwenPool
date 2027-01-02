@@ -24,14 +24,14 @@ DIRECT_PORT = 18768
 
 def _allowed_peer(ip, own, store):
     """True when ip is self or an online same-tailnet non-denied peer."""
-    if ip == own['ip']:
-        return True
-    if ipaddress.IPv4Address(ip) not in wire.TAIL:
-        return False
     try:
-        current, peers = identity.snapshot()
-        if current['tail'] != own['tail']:
+        if ipaddress.IPv4Address(ip) not in wire.TAIL:
             return False
+        current, peers = identity.snapshot()
+        if identity.status_binding(current) != identity.status_binding(own):
+            return False
+        if ip == current['ip']:
+            return True
         for peer in peers:
             if peer['ip'] == ip and peer['tail'] == own['tail']:
                 return not store.denied(current, peer, 'host')

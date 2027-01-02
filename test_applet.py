@@ -107,11 +107,14 @@ class DirectSwarmTests(unittest.TestCase):
         import ipaddress
         import os
         import tempfile
+        from pathlib import Path
         from unittest.mock import patch
         import direct_swarm
         import device_wire as wire
 
-        own = {'id': 'self-node', 'tail': 'team', 'ip': '127.0.0.1', 'user': '1', 'name': 'Ace'}
+        own = direct_swarm.identity._StatusDevice(
+            {'id': 'self-node', 'tail': 'team', 'ip': '127.0.0.1', 'user': '1', 'name': 'Ace'})
+        own.status_epoch = 'a' * 64
         stop = threading.Event()
 
         def fake_local(req, token):
@@ -121,6 +124,9 @@ class DirectSwarmTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as private, patch.dict(os.environ, LOCALAPPDATA=private), \
              patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
+             patch.object(direct_swarm.identity.quicknet, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
+             patch.object(direct_swarm.identity, 'snapshot', return_value=(own, [])), \
+             patch.object(direct_swarm.pool, 'default_state', return_value=Path(private)/'worker'/'state'), \
              patch.object(wire, '_local', side_effect=fake_local):
             with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0) as (port, model):
                 self.assertEqual(model, 'qwenpool/demo')

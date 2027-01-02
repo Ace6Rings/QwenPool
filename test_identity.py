@@ -9,7 +9,9 @@ import identity
 
 
 def node(number, **updates):
-    result = dict(ID='n' + str(number), UserID=number, Online=True,
+    result = dict(ID='n' + str(number), UserID=number, Online=True, InNetworkMap=True,
+                  DNSName='pc-' + str(number) + '.fixture.ts.net.',
+                  PublicKey='nodekey:' + format(number, '064x'),
                   HostName='PC-' + str(number), TailscaleIPs=['100.64.1.' + str(number)])
     result.update(updates)
     return result
@@ -17,8 +19,9 @@ def node(number, **updates):
 
 class IdentityTests(unittest.TestCase):
     def setUp(self):
-        self.status = dict(Self=node(1), CurrentTailnet=dict(StableID='tailA'),
-                           Peer={'second':node(2)})
+        self.status = dict(BackendState='Running', HaveNodeKey=True, Self=node(1),
+                           CurrentTailnet=dict(StableID='tailA', MagicDNSSuffix='fixture.ts.net'),
+                           Peer={node(2)['PublicKey']:node(2)})
         patcher = patch('quicknet._status', return_value=self.status)
         patcher.start()
         self.addCleanup(patcher.stop)

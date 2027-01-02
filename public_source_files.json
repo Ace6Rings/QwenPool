@@ -73,6 +73,7 @@
     "device_admin.py",
     "devices_ui.py",
     "test_identity.py",
+    "test_verified_status.py",
     "test_device_wire.py",
     "test_device_link.py",
     "hub.py",

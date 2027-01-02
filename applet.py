@@ -197,6 +197,7 @@ class QwenPoolApplet:
         self.bridge = None
         self.caller_routes_lock = threading.Lock()
         self.caller_routes = {}
+        self.caller_catalog = identity.RouteCatalog()
         self.caller_host_count = 0
         self.caller_proxy_bind = tk.StringVar(value='127.0.0.1')
         self.caller_proxy_port = tk.StringVar(value='18767')
@@ -835,12 +836,23 @@ class QwenPoolApplet:
     # ---- Independent Session Runners ----
     def _run_caller_session(self, session_stop, mark_online):
         def complete(model_id, messages):
-            with self.caller_routes_lock:
-                target = self.caller_routes.get(model_id)
-            if not target:
-                raise RuntimeError('Host offline.')
+            try:
+                own, peers = identity.snapshot()
+            except Exception:
+                self._clear_caller_catalog(bridge)
+                raise RuntimeError('Tailscale identity unavailable. Refresh hosts.') from None
+            try:
+                with self.caller_routes_lock:
+                    if self.bridge is not bridge or bridge.closed:
+                        raise RuntimeError('Caller session stopped.')
+                    target = self.caller_catalog.resolve(model_id, own, peers)
+            except (RuntimeError, ValueError):
+                self._clear_caller_catalog(bridge)
+                raise RuntimeError('Tailscale identity changed. Refresh hosts.') from None
+            if session_stop.is_set():
+                raise RuntimeError('Caller session stopped.')
             real_model, ip, port, _busy = target
-            return direct_swarm.complete_direct(self.own['ip'], ip, real_model, messages, session_stop, port=port)
+            return direct_swarm.complete_direct(own['ip'], ip, real_model, messages, session_stop, port=port)
 
         try:
             port = int(self.caller_proxy_port.get().strip() or '18767')
@@ -859,22 +871,46 @@ class QwenPoolApplet:
             while not session_stop.wait(5.0):
                 self._discover_into_bridge(bridge)
         finally:
+            self._clear_caller_catalog(bridge)
             bridge.close()
             if self.bridge is bridge:
                 self.bridge = None
 
+    def _clear_caller_catalog(self, bridge, generation=None):
+        with self.caller_routes_lock:
+            if self.bridge is not bridge:
+                return
+            if not self.caller_catalog.clear(generation):
+                return
+            self.caller_routes = {}
+            self.caller_host_count = 0
+            if bridge is not None and not bridge.closed:
+                bridge.update_catalog({})
+
     def _discover_into_bridge(self, bridge):
+        with self.caller_routes_lock:
+            if self.bridge is not bridge or bridge.closed:
+                return
+            generation = self.caller_catalog.begin()
         try:
             own, peers = identity.snapshot()
+            found = direct_swarm.discover_direct(own, peers, include_self=True)
         except Exception:
+            self._clear_caller_catalog(bridge, generation)
             return
-        found = direct_swarm.discover_direct(own, peers, include_self=True)
-        with self.caller_routes_lock:
-            self.caller_routes = found
-            self.caller_host_count = len(found)
-        routes = {mid: (meta[0], '0' * 32) for mid, meta in found.items()}
-        info = {mid: {'name': 'swarm-host', 'busy': meta[3]} for mid, meta in found.items()}
-        bridge.update_catalog(routes, info)
+        try:
+            with self.caller_routes_lock:
+                if self.bridge is not bridge or bridge.closed:
+                    return
+                if not self.caller_catalog.publish(generation, own, peers, found):
+                    return
+                self.caller_routes = {mid: item[0] for mid, item in self.caller_catalog.entries.items()}
+                self.caller_host_count = len(self.caller_routes)
+                routes = {mid: (meta[0], '0' * 32) for mid, meta in self.caller_routes.items()}
+                info = {mid: {'name': 'swarm-host', 'busy': meta[3]} for mid, meta in self.caller_routes.items()}
+                bridge.update_catalog(routes, info)
+        except Exception:
+            self._clear_caller_catalog(bridge, generation)
 
     def refresh_direct_swarm(self):
         if self.bridge and not self.bridge.closed:
@@ -968,11 +1004,10 @@ class QwenPoolApplet:
         role = self.active_role
         self.supervisors[role].stop()
         if role == 'user' and self.bridge:
-            self.bridge.close()
+            bridge = self.bridge
+            self._clear_caller_catalog(bridge)
+            bridge.close()
             self.bridge = None
-            with self.caller_routes_lock:
-                self.caller_routes.clear()
-                self.caller_host_count = 0
         self._refresh_keys_table()
         self._update_header_buttons()
 
