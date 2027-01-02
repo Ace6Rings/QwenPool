@@ -141,13 +141,16 @@ class UpdateVerificationTests(unittest.TestCase):
         import applet_updates as u
         self.u = u
         self.commit = 'a' * 40
+        self.baseline = u.version_key('v0.1.6-rc.2')
         self.tag = 'v0.1.6-rc3.prototype'
         self.manifest = ('# source-commit: ' + self.commit + chr(10) +
-                         ''.join('b'*64 + '  ' + name + chr(10) for name in u.APPLET_ASSETS)).encode('ascii')
+                         ''.join('b'*64 + '  ' + name + chr(10) for name in u.APPLET_ASSETS) +
+                         'd'*64 + '  ' + u.SOURCE_ASSET + chr(10)).encode('ascii')
         self.release = dict(draft=False, prerelease=True, tag_name=self.tag,
                             target_commitish=self.commit, published_at='2027-01-02T04:00:00Z',
                             assets=[dict(name=name, state='uploaded', size=1, digest='sha256:'+'b'*64)
                                     for name in u.APPLET_ASSETS] +
+                                   [dict(name=u.SOURCE_ASSET,state='uploaded',size=1,digest='sha256:'+'d'*64)] +
                                    [dict(name='SHA256SUMS.txt', state='uploaded', size=len(self.manifest),
                                          digest='sha256:'+hashlib.sha256(self.manifest).hexdigest())])
 
@@ -162,8 +165,8 @@ class UpdateVerificationTests(unittest.TestCase):
              patch.object(self.u,'get_manifest',return_value=self.manifest) as fetch:
             self.assertIsNone(self.u.release_link(self.release))
             query.assert_not_called(); fetch.assert_not_called()
-            self.assertEqual(self.u.release_link(self.release,True),
-                             ('New verified prototype',self.u.WEB+'/releases/tag/'+self.tag))
+            self.assertEqual(self.u.release_link(self.release,True,self.baseline),
+                             ('Review newer prototype (manual)',self.u.WEB+'/releases/tag/'+self.tag))
             self.assertEqual(query.call_count,2); fetch.assert_called_once_with(self.tag)
 
     def test_draft_partial_duplicate_asset_and_bad_tag_rejected_without_fetch(self):
@@ -177,7 +180,7 @@ class UpdateVerificationTests(unittest.TestCase):
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get') as query,patch.object(self.u,'get_manifest') as fetch:
             for candidate in candidates:
-                self.assertIsNone(self.u.release_link(candidate,True))
+                self.assertIsNone(self.u.release_link(candidate,True,self.baseline))
             query.assert_not_called();fetch.assert_not_called()
 
     def test_source_mismatch_and_old_commit_rejected(self):
@@ -185,11 +188,11 @@ class UpdateVerificationTests(unittest.TestCase):
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get',return_value=self.tag_ref('d'*40)), \
              patch.object(self.u,'get_manifest') as fetch:
-            self.assertIsNone(self.u.release_link(self.release,True));fetch.assert_not_called()
+            self.assertIsNone(self.u.release_link(self.release,True,self.baseline));fetch.assert_not_called()
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='behind')]), \
              patch.object(self.u,'get_manifest') as fetch:
-            self.assertIsNone(self.u.release_link(self.release,True));fetch.assert_not_called()
+            self.assertIsNone(self.u.release_link(self.release,True,self.baseline));fetch.assert_not_called()
 
     def test_published_branch_label_with_exact_source_tag(self):
         from unittest.mock import patch
@@ -197,14 +200,14 @@ class UpdateVerificationTests(unittest.TestCase):
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]) as query, \
              patch.object(self.u,'get_manifest',return_value=self.manifest):
-            self.assertEqual(self.u.release_link(release,True),
-                             ('New verified prototype',self.u.WEB+'/releases/tag/'+self.tag))
+            self.assertEqual(self.u.release_link(release,True,self.baseline),
+                             ('Review newer prototype (manual)',self.u.WEB+'/releases/tag/'+self.tag))
             self.assertEqual(query.call_args_list[0].args[0],
                              '/git/ref/tags/' + self.tag)
         with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get',side_effect=[self.tag_ref('d'*40),dict(status='ahead')]), \
              patch.object(self.u,'get_manifest',return_value=self.manifest):
-            self.assertIsNone(self.u.release_link(release,True))
+            self.assertIsNone(self.u.release_link(release,True,self.baseline))
 
     def test_exact_tag_and_bounded_annotated_peel(self):
         from unittest.mock import patch
@@ -233,13 +236,14 @@ class UpdateVerificationTests(unittest.TestCase):
             with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
                  patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]), \
                  patch.object(self.u,'get_manifest',return_value=manifest):
-                self.assertIsNone(self.u.release_link(release,True))
+                self.assertIsNone(self.u.release_link(release,True,self.baseline))
 
     def test_diverged_or_behind_source_does_not_offer_update(self):
         from unittest.mock import patch
         for status in ('behind','diverged','identical'):
             with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-                 patch.object(self.u,'get',side_effect=[{},dict(sha=self.commit),dict(status=status)]) as query:
+                 patch.object(self.u,'installed_release_version',return_value=self.baseline), \
+                 patch.object(self.u,'get',side_effect=[[],dict(sha=self.commit),dict(status=status)]) as query:
                 self.assertIsNone(self.u.check(False))
                 self.assertEqual(query.call_count,3)
 
@@ -250,7 +254,8 @@ class UpdateVerificationTests(unittest.TestCase):
                                    (dict(head_sha=self.commit,conclusion='success'),'View tested CI build'),
                                    (dict(head_sha='f'*40,conclusion='success'),'Build tests pending or failed')):
             with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
-                 patch.object(self.u,'get',side_effect=[{},dict(sha=self.commit),dict(status='ahead'),
+                 patch.object(self.u,'installed_release_version',return_value=self.baseline), \
+                 patch.object(self.u,'get',side_effect=[[],dict(sha=self.commit),dict(status='ahead'),
                      dict(workflow_runs=[build]),dict(workflow_runs=[regression])]):
                 self.assertEqual(self.u.check()[0],label)
 
@@ -271,6 +276,7 @@ class UpdateVerificationTests(unittest.TestCase):
                 'not-a-version','v0.1.6')]
         # Highest stable candidate is incompatible; try rc.10 before rc.9.
         with patch.object(u,'get',return_value=rows), \
+             patch.object(u,'installed_release_version',return_value=self.baseline), \
              patch.object(u,'release_link',side_effect=[None,('verified','url')]) as offer:
             self.assertEqual(u.check(True),('verified','url'))
             self.assertEqual([c.args[0]['tag_name'] for c in offer.call_args_list],
@@ -281,22 +287,112 @@ class UpdateVerificationTests(unittest.TestCase):
         with patch.object(self.u,'COMMIT',self.commit),patch.object(self.u,'BUILT',0), \
              patch.object(self.u,'get',return_value=self.tag_ref()), \
              patch.object(self.u,'get_manifest') as fetch:
-            self.assertIsNone(self.u.release_link(self.release,True))
+            self.assertIsNone(self.u.release_link(self.release,True,self.baseline))
             fetch.assert_not_called()
         for release in (dict(self.release,prerelease=False),
                         dict(self.release,tag_name='v0.1.6',prerelease=True)):
             with patch.object(self.u,'get') as query:
-                self.assertIsNone(self.u.release_link(release,True))
+                self.assertIsNone(self.u.release_link(release,True,self.baseline))
                 query.assert_not_called()
 
-    def test_stable_and_prototype_channel_requests(self):
+    def test_source_zip_metadata_and_manifest_required(self):
+        import copy,hashlib
         from unittest.mock import patch
-        # No verified release, local commit equals branch, no update.
-        for opt,path in ((False,'/releases/latest'),(True,'/releases?per_page=20')):
-            with patch.object(self.u,'COMMIT',self.commit),patch.object(self.u,'BUILT',0), \
-                 patch.object(self.u,'get',side_effect=[[] if opt else {},dict(sha=self.commit)]) as query:
-                self.assertIsNone(self.u.check(opt))
-                self.assertEqual(query.call_args_list[0].args[0],path)
+        source=next(row for row in self.release['assets'] if row['name']==self.u.SOURCE_ASSET)
+        for change in ('missing','duplicate','wrong_size','wrong_digest','manifest_mismatch'):
+            release=copy.deepcopy(self.release); rows=release['assets']
+            actual=next(row for row in rows if row['name']==self.u.SOURCE_ASSET)
+            manifest=self.manifest
+            if change=='missing': rows.remove(actual)
+            elif change=='duplicate': rows.append(dict(actual))
+            elif change=='wrong_size': actual['size']=0
+            elif change=='wrong_digest': actual['digest']='invalid'
+            else:
+                manifest=manifest.replace(b'd'*64,b'e'*64)
+                rows[-1].update(size=len(manifest),digest='sha256:'+hashlib.sha256(manifest).hexdigest())
+            with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
+                 patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]), \
+                 patch.object(self.u,'get_manifest',return_value=manifest):
+                self.assertIsNone(self.u.release_link(release,True,self.baseline),change)
+
+    def test_actual_rc3_public_manifest_baseline(self):
+        import hashlib
+        from unittest.mock import patch
+        commit='3eb3c08d499801a17c2b2c92f18a96c4c1b142ca'
+        tag='v0.1.6-rc3.prototype'
+        contents=[('QwenPool-Applet-linux-x86_64',27180600,'1f3364ae0619346a527c6e712483e5972c35eb11a25def387d8f952b5ffb731f'),
+                  ('QwenPool-Applet-windows-x86_64.exe',13333043,'85befaecb2fdf36c8b358a2ffe0ccff7c9e4262c814f0a1604f56334de5ae912'),
+                  ('QwenPool-Source.zip',341228,'d3faefdf327317ed5edf43c34540aad0cda2c705d364c549fa82872b4286de8c')]
+        manifest=('# source-commit: '+commit+'\n'+''.join(digest+'  '+name+'\n' for name,_,digest in contents)).encode('ascii')
+        digest=hashlib.sha256(manifest).hexdigest()
+        self.assertEqual(digest,'df83f006b49c5d4c79db0dea3088320ff8d7de0868c82ecfacc68e6923f60df5')
+        assets=[dict(name=name,size=size,digest='sha256:'+digest,state='uploaded') for name,size,digest in contents]
+        assets.append(dict(name='SHA256SUMS.txt',size=340,digest='sha256:'+digest,state='uploaded'))
+        release=dict(draft=False,prerelease=True,tag_name=tag,target_commitish='main',
+                     immutable=False,published_at='2027-01-02T05:00:36Z',assets=assets)
+        with patch.object(self.u,'COMMIT',commit), \
+             patch.object(self.u,'get',return_value=dict(ref='refs/tags/'+tag,object=dict(type='commit',sha=commit))), \
+             patch.object(self.u,'get_manifest',return_value=manifest):
+            self.assertEqual(self.u.installed_release_version([release]),self.u.version_key(tag))
+
+    def test_unique_installed_version_from_exact_published_tag(self):
+        from unittest.mock import patch
+        with patch.object(self.u,'COMMIT',self.commit), \
+             patch.object(self.u,'get',return_value=self.tag_ref()), \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            self.assertEqual(self.u.installed_release_version([self.release]),
+                             self.u.version_key(self.tag))
+            self.assertIsNone(self.u.installed_release_version([]))
+            self.assertIsNone(self.u.installed_release_version([self.release]*100))
+            self.assertIsNone(self.u.installed_release_version([self.release,self.release]))
+        with patch.object(self.u,'COMMIT',self.commit), \
+             patch.object(self.u,'resolved_tag_commit',return_value=self.commit), \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            second=dict(self.release,tag_name='v0.1.6-rc.3')
+            self.assertIsNone(self.u.installed_release_version([self.release,second]))
+        with patch.object(self.u,'COMMIT',self.commit), \
+             patch.object(self.u,'get',return_value=self.tag_ref()), \
+             patch.object(self.u,'get_manifest',return_value=b'invalid'):
+            self.assertIsNone(self.u.installed_release_version([self.release]))
+
+    def test_lower_or_equal_version_never_offered_even_if_descendant(self):
+        from unittest.mock import patch
+        for installed in (self.u.version_key('v0.1.6-rc.3'),
+                          self.u.version_key('v0.1.6-rc.4'),
+                          self.u.version_key('v0.1.6'),None):
+            with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
+                 patch.object(self.u,'get',side_effect=[self.tag_ref(),dict(status='ahead')]) as query:
+                self.assertIsNone(self.u.release_link(self.release,True,installed))
+                query.assert_not_called()
+
+    def test_stable_release_with_known_legacy_baseline(self):
+        from unittest.mock import patch
+        release=dict(self.release,tag_name='v0.1.6',prerelease=False)
+        ref=dict(ref='refs/tags/v0.1.6',object=dict(type='commit',sha=self.commit))
+        with patch.object(self.u,'COMMIT','c'*40),patch.object(self.u,'BUILT',0), \
+             patch.object(self.u,'get',side_effect=[ref,dict(status='ahead')]), \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            self.assertEqual(self.u.release_link(release,False,self.baseline),
+                ('Review newer release (manual)',self.u.WEB+'/releases/tag/v0.1.6'))
+
+    def test_malformed_installed_metadata_is_not_known(self):
+        from unittest.mock import patch
+        with patch.object(self.u,'COMMIT',self.commit), \
+             patch.object(self.u,'resolved_tag_commit',return_value=self.commit), \
+             patch.object(self.u,'get_manifest',return_value=self.manifest):
+            for rows in ({},[None],[dict(self.release,published_at=None)],
+                         [dict(self.release,target_commitish='d'*40)]):
+                self.assertIsNone(self.u.installed_release_version(rows))
+
+    def test_unknown_version_only_manual_release_page(self):
+        from unittest.mock import patch
+        for opt in (False,True):
+            with patch.object(self.u,'COMMIT',self.commit), \
+                 patch.object(self.u,'get',return_value=[]) as query:
+                self.assertEqual(self.u.check(opt),self.u.MANUAL_RELEASES)
+                query.assert_called_once_with('/releases?per_page=100')
+        with patch.object(self.u,'get',side_effect=OSError('offline')):
+            self.assertEqual(self.u.check(True),self.u.MANUAL_RELEASES)
 
 
 if __name__ == '__main__':

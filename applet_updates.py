@@ -17,7 +17,9 @@ except ImportError:
 WEB = 'https://github.com/Ace6Rings/QwenPool'
 API = 'https://api.github.com/repos/Ace6Rings/QwenPool'
 BUILDS = WEB + '/actions/workflows/build-applet.yml?query=branch%3Aquick-sessions'
+MANUAL_RELEASES = ('Browse releases (manual)', WEB + '/releases')
 APPLET_ASSETS = ('QwenPool-Applet-windows-x86_64.exe', 'QwenPool-Applet-linux-x86_64')
+SOURCE_ASSET = 'QwenPool-Source.zip'
 SHA = r'[0-9a-f]{40}'
 DIGEST = r'sha256:[0-9a-f]{64}'
 
@@ -47,7 +49,7 @@ def version_key(tag):
         return (*map(int, stable.groups()), 1, 0)
     rc = re.fullmatch(version + r'-rc\.' + number, tag)
     if rc is None:
-        # Historical published prototypes remain manually discoverable only.
+        # Historical RC labels participate in manual discovery, never installation.
         rc = re.fullmatch(version + '-rc' + number + r'\.prototype(?:\.final)?', tag)
     if rc:
         major, minor, patch, candidate = map(int, rc.groups())
@@ -81,32 +83,11 @@ def resolved_tag_commit(tag):
     return None
 
 
-def release_link(release, include_prereleases=False):
-    """Reject partial, stale or source-mismatched releases before advertising.
-
-    Prerelease acceptance is opt-in. Manifest hashes are checked against GitHub's
-    asset digests, not a signature; the user downloads and verifies separately.
-    """
-    if not isinstance(release, dict) or release.get('draft') is not False:
-        return None
-    if type(release.get('prerelease')) is not bool or (release['prerelease'] and not include_prereleases):
-        return None
-    tag, commit = release.get('tag_name'), release.get('target_commitish')
-    version = version_key(tag)
-    if version is None or bool(version[3]) == release['prerelease']:
-        return None
-    if not isinstance(commit, str) or not commit or len(commit) > 256:
-        return None
-    try:
-        published = datetime.fromisoformat(release['published_at'].replace('Z','+00:00'))
-        if published.tzinfo is None or published.timestamp() <= BUILT:
-            return None
-    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-        return None
+def release_assets(release):
     rows = release.get('assets')
     if not isinstance(rows, list):
         return None
-    wanted = ('SHA256SUMS.txt',) + APPLET_ASSETS
+    wanted = ('SHA256SUMS.txt', SOURCE_ASSET) + APPLET_ASSETS
     assets = {}
     for name in wanted:
         found = [row for row in rows if isinstance(row, dict) and row.get('name') == name]
@@ -119,6 +100,104 @@ def release_link(release, include_prereleases=False):
         assets[name] = row
     if assets['SHA256SUMS.txt']['size'] > 65536:
         return None
+    return assets
+
+
+def manifest_matches(tag, commit, assets):
+    manifest = get_manifest(tag)
+    manifest_asset = assets['SHA256SUMS.txt']
+    if len(manifest) != manifest_asset['size'] or 'sha256:' + hashlib.sha256(manifest).hexdigest() != manifest_asset['digest']:
+        return False
+    try:
+        lines = manifest.decode('ascii').splitlines()
+    except UnicodeDecodeError:
+        return False
+    source = [line for line in lines if line.startswith('# source-commit:')]
+    if source != ['# source-commit: ' + commit]:
+        return False
+    for name in APPLET_ASSETS + (SOURCE_ASSET,):
+        matches = [line for line in lines if line.endswith('  ' + name)]
+        if matches != [assets[name]['digest'].split(':')[1] + '  ' + name]:
+            return False
+    return True
+
+
+def installed_release_version(releases):
+    """Find one corresponding published version for manual discovery only.
+
+    A source commit match is not proof of the installed executable's bytes.
+    Do not infer a version from an incomplete list, ambiguous tags or bad manifest.
+    """
+    if not isinstance(COMMIT, str) or not re.fullmatch(SHA, COMMIT):
+        return None
+    if not isinstance(releases, list) or len(releases) >= 100:
+        return None
+    matches = []
+    seen = set()
+    for release in releases:
+        if not isinstance(release, dict) or type(release.get('draft')) is not bool:
+            return None
+        if release['draft']:
+            continue
+        tag = release.get('tag_name')
+        if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', tag) or tag in seen:
+            return None
+        seen.add(tag)
+        commit = resolved_tag_commit(tag)
+        if commit is None:
+            return None
+        if commit == COMMIT:
+            matches.append(release)
+            if len(matches) > 1:
+                return None
+    if len(matches) != 1:
+        return None
+    release = matches[0]
+    tag = release['tag_name']
+    version = version_key(tag)
+    target = release.get('target_commitish')
+    if (version is None or type(release.get('prerelease')) is not bool
+            or bool(version[3]) == release['prerelease']
+            or not isinstance(target, str) or not target or len(target) > 256
+            or (re.fullmatch(SHA, target) and target != COMMIT)):
+        return None
+    try:
+        published = datetime.fromisoformat(release['published_at'].replace('Z','+00:00'))
+        if published.tzinfo is None:
+            return None
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+    assets = release_assets(release)
+    return version if assets and manifest_matches(tag, COMMIT, assets) else None
+
+
+def release_link(release, include_prereleases=False, installed_version=None):
+    """Reject partial, stale or source-mismatched releases before advertising.
+
+    Prerelease acceptance is opt-in. A unique corresponding installed version
+    must be known for monotonic version comparison. Manifest and source metadata
+    do not establish executable provenance; the user verifies downloads manually.
+    """
+    if not isinstance(release, dict) or release.get('draft') is not False:
+        return None
+    if type(release.get('prerelease')) is not bool or (release['prerelease'] and not include_prereleases):
+        return None
+    tag, commit = release.get('tag_name'), release.get('target_commitish')
+    version = version_key(tag)
+    if (version is None or bool(version[3]) == release['prerelease']
+            or installed_version is None or version <= installed_version):
+        return None
+    if not isinstance(commit, str) or not commit or len(commit) > 256:
+        return None
+    try:
+        published = datetime.fromisoformat(release['published_at'].replace('Z','+00:00'))
+        if published.tzinfo is None or published.timestamp() <= BUILT:
+            return None
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+    assets = release_assets(release)
+    if assets is None:
+        return None
     # The exact tag must resolve to the declared commit, and installed builds
     # must not be offered older or unrelated source history.
     tag_commit = resolved_tag_commit(tag)
@@ -129,43 +208,33 @@ def release_link(release, include_prereleases=False):
     commit = tag_commit
     if COMMIT and (not re.fullmatch(SHA, COMMIT) or get('/compare/' + COMMIT + '...' + commit).get('status') != 'ahead'):
         return None
-    manifest = get_manifest(tag)
-    manifest_asset = assets['SHA256SUMS.txt']
-    if len(manifest) != manifest_asset['size'] or 'sha256:' + hashlib.sha256(manifest).hexdigest() != manifest_asset['digest']:
+    if not manifest_matches(tag, commit, assets):
         return None
-    try:
-        lines = manifest.decode('ascii').splitlines()
-    except UnicodeDecodeError:
-        return None
-    source = [line for line in lines if line.startswith('# source-commit:')]
-    if source != ['# source-commit: ' + commit]:
-        return None
-    for name in APPLET_ASSETS:
-        matches = [line for line in lines if line.endswith('  ' + name)]
-        if matches != [assets[name]['digest'].split(':')[1] + '  ' + name]:
-            return None
-    return ('New verified prototype' if release['prerelease'] else 'New verified release',
+    return ('Review newer prototype (manual)' if release['prerelease'] else 'Review newer release (manual)',
             WEB + '/releases/tag/' + urllib.parse.quote(tag, safe=''))
 
 
 def check(include_prereleases=False):
     try:
-        releases = get('/releases?per_page=20') if include_prereleases else [get('/releases/latest')]
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise
-    else:
-        ordered = [(version_key(row.get('tag_name')), row) for row in releases
-                   if isinstance(row, dict)] if isinstance(releases, list) else []
-        for _version, release in sorted((item for item in ordered if item[0] is not None),
-                                        key=lambda item: item[0], reverse=True):
-            try:
-                link = release_link(release, include_prereleases)
-            except (OSError, ValueError, AttributeError, TypeError):
-                # A broken asset or metadata query never becomes a trusted link.
-                continue
-            if link:
-                return link
+        # Both channels need the installed version, possibly a prerelease.
+        # A full bounded page is ambiguous: never imply it was the whole list.
+        releases = get('/releases?per_page=100')
+        baseline = installed_release_version(releases)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return MANUAL_RELEASES
+    if baseline is None:
+        return MANUAL_RELEASES
+    ordered = [(version_key(row.get('tag_name')), row) for row in releases
+               if isinstance(row, dict)]
+    for _version, release in sorted((item for item in ordered if item[0] is not None),
+                                    key=lambda item: item[0], reverse=True):
+        try:
+            link = release_link(release, include_prereleases, baseline)
+        except (OSError, ValueError, AttributeError, TypeError):
+            # A broken asset or metadata query never becomes a trusted link.
+            continue
+        if link:
+            return link
     # If no complete corresponding release exists, show the CI build page,
     # not an unverified asset or a remote installer.
     head = get('/commits/quick-sessions')['sha']
