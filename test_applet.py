@@ -76,6 +76,8 @@ class MetricsTests(unittest.TestCase):
 class DirectSwarmTests(unittest.TestCase):
     def test_direct_host_and_caller_no_coordinator(self):
         import ipaddress
+        import os
+        import tempfile
         from unittest.mock import patch
         import direct_swarm
         import device_wire as wire
@@ -88,7 +90,8 @@ class DirectSwarmTests(unittest.TestCase):
                 return {'models': ['qwenpool/demo']}
             return {'reply': 'direct-ok'}
 
-        with patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
+        with tempfile.TemporaryDirectory() as private, patch.dict(os.environ, LOCALAPPDATA=private), \
+             patch.object(wire, 'TAIL', ipaddress.ip_network('127.0.0.0/8')), \
              patch.object(wire, '_local', side_effect=fake_local):
             with direct_swarm.serve_direct_host(own, 'a' * 43, lambda: True, stop, port=0) as (port, model):
                 self.assertEqual(model, 'qwenpool/demo')
