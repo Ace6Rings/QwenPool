@@ -130,6 +130,74 @@ class Suite(unittest.TestCase):
                 pool.from_request_json(raw)
         self.assertEqual(pool.from_json(b'{"value": 1.25e-4, "nested": {"x":1}}'),{"value":.000125,"nested":{"x":1}})
 
+    def test_short_rejection_close_is_time_and_size_bounded(self):
+        import socket
+        from unittest.mock import Mock,call
+        h=object.__new__(pool.Handler)
+        h.rfile=Mock();h.wfile=Mock();h.connection=Mock()
+        h.rejected_short_body=1400
+        h.rfile.read1.side_effect=[b'x'*1024,b'x'*376]
+        with patch.object(pool.time,"monotonic",side_effect=[10,10,10.01]):
+            h.finish_rejected_short_body()
+        h.wfile.flush.assert_called_once_with()
+        h.connection.shutdown.assert_called_once_with(socket.SHUT_WR)
+        self.assertEqual(h.rfile.read1.call_args_list,[call(1024),call(376)])
+        self.assertEqual(h.rejected_short_body,0)
+        h.rfile.reset_mock();h.connection.reset_mock();h.wfile.reset_mock()
+        h.rejected_short_body=pool.REJECT_CLOSE_MAX_BYTES+1
+        h.finish_rejected_short_body()
+        h.rfile.read1.assert_not_called();h.wfile.flush.assert_not_called()
+        h.connection.shutdown.assert_not_called()
+        h.rejected_short_body=1400;h.rfile.read1.side_effect=None
+        h.rfile.read1.return_value=b'x'
+        with patch.object(pool.time,"monotonic",side_effect=[10,10,10.2]):
+            h.finish_rejected_short_body()
+        h.rfile.read1.assert_called_once_with(1024)
+        self.assertEqual(h.rejected_short_body,0)
+
+    def test_rejected_close_hint_is_inference_only_and_bounded(self):
+        from unittest.mock import Mock
+        for mode,path,n,status,expected in (
+                ("gateway","/v1/chat/completions",1200,429,1200),
+                ("gateway","/v1/chat/completions",pool.REJECT_CLOSE_MAX_BYTES+1,429,0),
+                ("gateway","/api/cancel",1200,429,0),
+                ("worker","/rpc",1200,429,0),
+                ("gateway","/v1/chat/completions",1200,403,0)):
+            h=object.__new__(pool.Handler);h.path=path
+            h.server=Mock();h.server.mode=mode;h.headers={"Content-Length":str(n)}
+            h.server.reserve_request_body.side_effect=pool.PoolError("fixture",status)
+            h.rejected_short_body=0;h.reserved_body_size=0;h.rfile=Mock()
+            with self.assertRaises(pool.PoolError):h.read_body()
+            self.assertEqual(h.rejected_short_body,expected)
+            self.assertEqual(h.reserved_body_size,0);h.rfile.read.assert_not_called()
+            h.rfile.read1.assert_not_called()
+
+    def test_short_rejection_close_handles_eof_and_socket_errors(self):
+        from unittest.mock import Mock
+        for error in (None,OSError("fixture")):
+            h=object.__new__(pool.Handler);h.rejected_short_body=100
+            h.rfile=Mock();h.wfile=Mock();h.connection=Mock()
+            h.rfile.read1.return_value=b"";h.rfile.read1.side_effect=error
+            h.finish_rejected_short_body()
+            h.rfile.read1.assert_called_once_with(100)
+            self.assertEqual(h.rejected_short_body,0)
+
+    def test_short_authorized_capacity_rejection_preserves_429(self):
+        calls=[]
+        def backend(*_):
+            calls.append(1);return {"choices":[]}
+        w=self.worker("bounded-close",backend=backend);c,p=self.coordinator([("A",w)]);self.online(w)
+        g=server(c,"gateway");self.servers.append(g)
+        req=request(messages=[{"role":"user","content":"synthetic short input"}])
+        with patch.object(pool,"MAX_INFLIGHT_REQUEST_BYTES",0):
+            self.assertEqual(call_http(g.server_port,"POST","/v1/chat/completions",req,p["token"])[0],429)
+            self.assertEqual(g.request_bytes,0)
+            self.assertEqual(calls,[])
+            with c.lock:self.assertFalse(c.jobs)
+        self.assertEqual(call_http(g.server_port,"POST","/v1/chat/completions",req,p["token"])[0],200)
+        wait(lambda:g.request_bytes==0)
+        self.assertEqual(calls,[1])
+
     def test_body_capacity_reserves_queued_input_and_releases_after_job(self):
         entered=threading.Event();release=threading.Event()
         def backend(*_):
